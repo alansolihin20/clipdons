@@ -12,6 +12,12 @@ export interface TranscriptLine {
 }
 
 export interface ViralClip {
+  goal_id?: string;
+  replay_start?: number;
+  replay_end?: number;
+  goal_time?: number;
+  replay_included?: boolean;
+  detection_evidence?: string;
   title: string;
   start_time: number;
   end_time: number;
@@ -24,7 +30,16 @@ export interface ViralClip {
   hashtag_suggestion?: string;
 }
 
+export interface FootballHighlight {
+  title: string;
+  duration: number;
+  segments: ViralClip[];
+}
+
 export interface AnalyzeResponse {
+  football_highlights?: FootballHighlight[];
+  football_versions?: 1 | 2;
+  analysis_mode?: 'regular' | 'football';
   video_id: string;
   title: string;
   duration: number;
@@ -94,6 +109,7 @@ export interface HardwareAccelInfo {
 }
 
 export interface RenderSettings {
+  footballVersions?: 1 | 2;
   renderEngine?: 'server' | 'client';
   aspectRatio: AspectRatioOption;
   backgroundStyle: BackgroundStyle;

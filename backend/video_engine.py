@@ -2984,7 +2984,8 @@ def render_clip_to_mp4(
     original_audio_volume: float = 1.0,
     # Hardware acceleration selection ('auto', 'nvenc', 'amf', 'qsv', 'cpu')
     hardware_accel: Optional[str] = "auto",
-    title_y_percent: Optional[float] = None
+    title_y_percent: Optional[float] = None,
+    max_duration: Optional[float] = None
 ) -> str:
     """
     Renders the final 1080x1920 short-form video with layout, aspect ratio, titles, subtitles,
@@ -3189,6 +3190,7 @@ def render_clip_to_mp4(
     chosen_encoder_name, chosen_encoder_args = resolve_encoder(hardware_accel)
     v_codec_args = chosen_encoder_args
 
+    duration_args = ["-t", str(float(max_duration))] if max_duration is not None else []
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(video_path),
@@ -3201,6 +3203,7 @@ def render_clip_to_mp4(
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         "-shortest",
+        *duration_args,
         str(output_mp4_path)
     ]
 
@@ -3240,6 +3243,7 @@ def render_clip_to_mp4(
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
                 "-shortest",
+                *duration_args,
                 str(output_mp4_path)
             ]
             res_cpu = None

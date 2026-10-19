@@ -20,12 +20,8 @@ from backend.services.render_service import (
 )
 from backend.services.system_service import (
     auto_cleanup_expired_files,
-    clear_temp_files,
-    get_current_git_info,
     get_dir_size_and_count,
     get_temp_storage_summary,
-    run_git_command,
-    trigger_detached_restart,
 )
 from backend.services.youtube_service import (
     check_single_supadata_key,
@@ -57,12 +53,8 @@ __all__ = [
     "render_single_batch_clip",
     "update_batch_summary_and_zip",
     "auto_cleanup_expired_files",
-    "clear_temp_files",
-    "get_current_git_info",
     "get_dir_size_and_count",
     "get_temp_storage_summary",
-    "run_git_command",
-    "trigger_detached_restart",
     "check_single_supadata_key",
     "fetch_transcript",
     "fetch_transcript_cli",

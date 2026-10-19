@@ -1,3 +1,4 @@
+from backend.services.football_edits import football_edit_plans
 import asyncio
 import logging
 import os
@@ -300,13 +301,18 @@ async def render_merged_batch_clips(
     settings: RenderSettingsModel,
     target_url: str,
     transcript: Optional[List[Dict[str, Any]]] = None,
-    cookies_content: Optional[str] = None
+    cookies_content: Optional[str] = None,
+    output_index: int = 0,
 ):
+    if settings.football_versions:
+        # Output names identify files/queue entries, never text burned into football footage.
+        settings = settings.model_copy(update={"title_position": "none", "title_text": None})
     batch = RENDER_BATCHES.get(batch_id)
     if not batch:
         return
 
-    clip_status = batch["clips"][0]
+    clip_status = batch["clips"][output_index]
+    render_id = f"{batch_id}_v{output_index + 1}"
     clip_status["status"] = "downloading"
     clip_status["progress_percent"] = 10
     clip_status["error_message"] = None
@@ -324,7 +330,7 @@ async def render_merged_batch_clips(
             clip_status["progress_percent"] = 10 + int((i / max(1, total_segments)) * 25)
             s_t = float(seg.get("start_time", 0.0))
             e_t = float(seg.get("end_time", s_t + 30.0))
-            part_filename = f"{batch_id}_part_{i}_raw.mp4"
+            part_filename = f"{render_id}_part_{i}_raw.mp4"
             p_path = await asyncio.to_thread(
                 download_clip_segment,
                 target_url,
@@ -343,7 +349,7 @@ async def render_merged_batch_clips(
         clip_status["status"] = "transcribing"
         clip_status["progress_percent"] = 40
 
-        raw_merged_filename = f"{batch_id}_merged_raw.mp4"
+        raw_merged_filename = f"{render_id}_merged_raw.mp4"
         raw_merged_path = str(TEMP_DIR / raw_merged_filename)
 
         if len(part_paths) == 1:
@@ -395,12 +401,14 @@ async def render_merged_batch_clips(
             total_duration_sec += seg_dur
 
         total_duration_sec = max(1.0, total_duration_sec)
+        if settings.football_versions:
+            total_duration_sec = min(180.0, total_duration_sec)
 
-        display_title = clip_status.get("title") or clip_status.get("base_title") or "Highlight Video"
+        display_title = (clip_status.get("title") or clip_status.get("base_title") or "Highlight Video") if settings.title_position != "none" else None
         skip_ass_title = False
 
         if display_title and settings.title_position != "none" and has_emoji(display_title):
-            title_png_filename = f"{batch_id}_merged_title.png"
+            title_png_filename = f"{render_id}_merged_title.png"
             title_png_path = str(TEMP_DIR / title_png_filename)
             try:
                 canvas_w = 1920 if (settings.aspect_ratio == "16:9_landscape") else 1080
@@ -431,7 +439,7 @@ async def render_merged_batch_clips(
                 skip_ass_title = False
 
         if settings.caption_style != "none" or (display_title and settings.title_position != "none" and not skip_ass_title):
-            ass_filename = f"{batch_id}_merged.ass"
+            ass_filename = f"{render_id}_merged.ass"
             ass_path = str(TEMP_DIR / ass_filename)
             await asyncio.to_thread(
                 generate_ass_file,
@@ -465,7 +473,7 @@ async def render_merged_batch_clips(
 
         clean_safe_title = re.sub(r'[\\/*?:"<>|]', "", clip_status.get("base_title") or "highlight_compilation")
         clean_safe_title = clean_safe_title.replace(" ", "_")[:40] or "compilation"
-        out_filename = f"compilation_{clean_safe_title}_{batch_id}.mp4"
+        out_filename = f"compilation_{clean_safe_title}_{render_id}.mp4"
         out_path = str(EXPORTS_DIR / out_filename)
 
         await asyncio.to_thread(
@@ -481,6 +489,7 @@ async def render_merged_batch_clips(
             title_position=settings.title_position,
             ass_subtitles_path=ass_path,
             clip_duration=total_duration_sec,
+            max_duration=180.0 if settings.football_versions else None,
             title_overlay_path=title_overlay_path,
             title_duration=settings.title_duration if settings.title_duration else "entire",
             watermark_enabled=bool(settings.watermark_enabled),
@@ -554,7 +563,15 @@ async def process_batch_rendering(batch_id: str, request: RenderBatchRequest):
 
         cookies_content = getattr(request, "cookies", None)
         is_merged = bool(settings and getattr(settings, "render_mode", "separate") == "merged")
-        if is_merged:
+        if settings.football_versions:
+            for idx, (_, segments) in enumerate(football_edit_plans(clips, settings.football_versions)):
+                batch["current_clip_index"] = idx
+                await render_merged_batch_clips(
+                    batch_id=batch_id, clips=segments, settings=settings, target_url=target_url,
+                    transcript=request.transcript, cookies_content=cookies_content, output_index=idx,
+                )
+                batch["current_clip_index"] = idx + 1
+        elif is_merged:
             batch["current_clip_index"] = 0
             await render_merged_batch_clips(
                 batch_id=batch_id,
@@ -606,7 +623,18 @@ async def process_batch_retry(batch_id: str, clip_indices: List[int]):
 
         cookies_content = getattr(request, "cookies", None)
         is_merged = bool(batch.get("is_merged")) or bool(settings and getattr(settings, "render_mode", "separate") == "merged")
-        if is_merged:
+        if settings.football_versions:
+            plans = football_edit_plans(clips, settings.football_versions)
+            for idx in clip_indices:
+                if not 0 <= idx < len(plans):
+                    continue
+                batch["current_clip_index"] = idx
+                await render_merged_batch_clips(
+                    batch_id=batch_id, clips=plans[idx][1], settings=settings, target_url=target_url,
+                    transcript=request.transcript, cookies_content=cookies_content, output_index=idx,
+                )
+                batch["current_clip_index"] = idx + 1
+        elif is_merged:
             batch["current_clip_index"] = 0
             await render_merged_batch_clips(
                 batch_id=batch_id,

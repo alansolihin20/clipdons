@@ -1,3 +1,6 @@
+import { Icon } from './components/Icon';
+import { ChatGPTConnection } from './components/ChatGPTConnection';
+import { useChatGPTConnection } from './hooks/useChatGPTConnection';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { HeatmapTimeline } from './components/HeatmapTimeline';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
@@ -5,7 +8,6 @@ import { ClipStudioSection } from './components/ClipStudioSection';
 import { CookiesModal } from './components/CookiesModal';
 import { CookieWarningModal } from './components/CookieWarningModal';
 import { ClipTrimmerModal } from './components/ClipTrimmerModal';
-import { AppUpdateModal } from './components/AppUpdateModal';
 import { resilientFetch } from './utils/api';
 import { getStoredCookies, hasStoredCookies } from './utils/cookieUtils';
 import { extractAudioFromVideoClient } from './utils/audioExtractor';
@@ -22,7 +24,13 @@ declare global {
 }
 
 export default function App() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const [aiProvider, setAiProvider] = useState<'gemini' | 'chatgpt'>(() => localStorage.getItem('cliploop_ai_provider') === 'chatgpt' ? 'chatgpt' : 'gemini');
+  const chatgpt = useChatGPTConnection(aiProvider === 'chatgpt');
+  const [analysisMode, setAnalysisMode] = useState<'regular' | 'football'>('regular');
+  const footballMode = analysisMode === 'football';
+  const [footballVersions, setFootballVersions] = useState<1 | 2>(1);
+  const modeSuffix = footballMode ? `_mode_football_v3_${language}_versions_${footballVersions}` : '';
   const [url, setUrl] = useState('');
   const [gdriveUrl, setGdriveUrl] = useState('');
   const [sourceMode, setSourceMode] = useState<'youtube' | 'gdrive' | 'upload'>('youtube');
@@ -45,17 +53,10 @@ export default function App() {
     if (saved === '15s' || saved === '30s' || saved === '60s' || saved === 'auto') return saved;
     return '30s';
   });
+  const effectiveDuration = footballMode ? 'auto' : durationPref;
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('cheat_clip_gemini_api_key') || '');
   const [showApiKey, setShowApiKey] = useState(false);
   const [isCookiesModalOpen, setIsCookiesModalOpen] = useState(false);
-  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
-  const [allowAppUpdates, setAllowAppUpdates] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const host = window.location.hostname;
-      return host === 'localhost' || host === '127.0.0.1';
-    }
-    return false;
-  });
   const [hasCookies, setHasCookies] = useState<boolean>(() => hasStoredCookies());
   const [cookieWarningState, setCookieWarningState] = useState<{
     isOpen: boolean;
@@ -88,14 +89,16 @@ export default function App() {
   // AI model selection and custom focus prompt states
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     const saved = localStorage.getItem('cheat_clip_selected_model');
-    // Auto-migrate outdated 1.0 models to gemini-2.5-flash
-    if (saved && (saved.includes('1.0') || saved.includes('vision'))) {
-      localStorage.setItem('cheat_clip_selected_model', 'gemini-2.5-flash');
-      return 'gemini-2.5-flash';
+    // Migrate retired defaults; available models are refreshed using the current API key.
+    if (saved && (/^gemini-[12]\./.test(saved) || saved.includes('vision'))) {
+      localStorage.setItem('cheat_clip_selected_model', 'gemini-3.8-flash');
+      return 'gemini-3.8-flash';
     }
-    return saved || 'gemini-2.5-flash';
+    return saved || 'gemini-3.8-flash';
   });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const effectiveModel = aiProvider === 'chatgpt' ? chatgpt.model : selectedModel;
+  const providerCacheSuffix = aiProvider === 'chatgpt' ? `_provider_chatgpt_v1_${chatgpt.status.account_id}` : '';
   const [loadingModels, setLoadingModels] = useState(false);
   const [customPrompt, setCustomPrompt] = useState<string>('');
   const [targetClipCount, setTargetClipCount] = useState<number>(() => {
@@ -193,25 +196,24 @@ export default function App() {
     };
   }, []);
 
-  // Query server update permissions (disabled on remote VPS/Docker for security)
-  useEffect(() => {
-    fetch('/api/system/version')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data && typeof data.allow_update === 'boolean') {
-          setAllowAppUpdates(data.allow_update);
-        } else if (data && data.is_server) {
-          setAllowAppUpdates(false);
-        }
-      })
-      .catch(() => {
-        const host = window.location.hostname;
-        setAllowAppUpdates(host === 'localhost' || host === '127.0.0.1');
-      });
-  }, []);
-
   // Results
   const [result, setResult] = useState<AnalyzeResponse | null>(null);
+  const [footballPlanError, setFootballPlanError] = useState('');
+  useEffect(() => {
+    setFootballPlanError('');
+    if (!result || result.analysis_mode !== 'football' || result.football_highlights?.length || !result.clips.length) return;
+    const controller = new AbortController();
+    fetch('/api/football-plan', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+      body: JSON.stringify({ clips: result.clips, versions: result.football_versions || 1 }),
+    }).then(async response => {
+      if (!response.ok) throw new Error('Highlight plan unavailable');
+      const data = await response.json();
+      if (!Array.isArray(data.highlights) || !data.highlights.length) throw new Error('Preview gabungan belum tersedia. Coba muat ulang halaman.');
+      if (!controller.signal.aborted) setResult(current => current === result ? { ...current, football_highlights: data.highlights } : current);
+    }).catch(error => { if (!controller.signal.aborted) setFootballPlanError(error.message); });
+    return () => controller.abort();
+  }, [result]);
   const [activeClip, setActiveClip] = useState<ViralClip | null>(null);
   const [expandedClipIndex, setExpandedClipIndex] = useState<number | null>(null);
 
@@ -311,6 +313,14 @@ export default function App() {
 
   const handleStartBatchRender = async (settings: RenderSettings, forceProceed = false) => {
     if (!result) return;
+    if (result.analysis_mode === 'football') {
+      settings = {
+        ...settings, selectedClips: result.clips,
+        footballVersions: result.football_versions || 1, renderMode: 'merged', renderEngine: 'server',
+        titlePosition: 'none', titleText: undefined,
+        hardwareAccel: settings.hardwareAccel === 'browser_wasm' ? 'auto' : settings.hardwareAccel,
+      };
+    }
 
     if (!forceProceed && isCurrentVideoYouTube() && !hasStoredCookies()) {
       const skipped = sessionStorage.getItem('cheatclip_skip_cookie_warning') === 'true';
@@ -553,6 +563,7 @@ export default function App() {
             // Hardware Acceleration / Encoder
             hardware_accel: settings.hardwareAccel || 'auto',
             // Multi-Segment Merged Highlight Video
+            football_versions: settings.footballVersions,
             render_mode: settings.renderMode || 'separate',
             compilation_title: settings.compilationTitle || null,
           },
@@ -572,10 +583,10 @@ export default function App() {
       const isMerged = settings.renderMode === 'merged';
       setBatchProgress({
         batch_id: batchId,
-        total_clips: isMerged ? 1 : settings.selectedClips.length,
+        total_clips: data.total_clips ?? (isMerged ? 1 : settings.selectedClips.length),
         current_clip_index: 0,
         overall_status: 'running',
-        clips: isMerged ? [{
+        clips: data.clips ?? (isMerged ? [{
           clip_index: 0,
           title: settings.compilationTitle || (settings.selectedClips[0]?.title_suggestion || settings.selectedClips[0]?.title || 'Highlight Compilation') + ` (${settings.selectedClips.length} Segments)`,
           status: 'pending',
@@ -591,7 +602,7 @@ export default function App() {
             status: 'pending',
             progress_percent: 0,
           };
-        })
+        }))
       });
 
       // Listen to SSE progress
@@ -690,31 +701,6 @@ export default function App() {
       }, durationMs);
     }
   }, []);
-  const [isClearingGlobalTemp, setIsClearingGlobalTemp] = useState<boolean>(false);
-  const [showGlobalClearModal, setShowGlobalClearModal] = useState<boolean>(false);
-
-  const executeGlobalClearTemp = async () => {
-    if (isClearingGlobalTemp) return;
-    setIsClearingGlobalTemp(true);
-    try {
-      const resp = await fetch('/api/clear-temp', { method: 'POST' });
-      if (resp.ok) {
-        const data = await resp.json();
-        setToastMessage(data.message || t.header.clearedTempSuccess);
-        setTimeout(() => setToastMessage(null), 3500);
-      } else {
-        setToastMessage(t.header.clearedTempFailed);
-        setTimeout(() => setToastMessage(null), 3000);
-      }
-    } catch (e) {
-      console.error('Failed to clear temp folder:', e);
-      setToastMessage(t.header.clearedTempError);
-      setTimeout(() => setToastMessage(null), 3000);
-    } finally {
-      setIsClearingGlobalTemp(false);
-      setShowGlobalClearModal(false);
-    }
-  };
   const [copyTimestampMenuTarget, setCopyTimestampMenuTarget] = useState<'toolbar' | 'overview' | null>(null);
   const [copyTimestampScope, setCopyTimestampScope] = useState<'all' | 'marked'>('all');
 
@@ -778,6 +764,7 @@ export default function App() {
 
   // Fetch available AI models when API key is detected/entered
   useEffect(() => {
+    if (aiProvider !== 'gemini') return;
     const fetchModels = async () => {
       const cleanKey = apiKey.trim();
       if (!cleanKey || cleanKey.length < 20 || cleanKey.toLowerCase() === 'mock') {
@@ -796,7 +783,7 @@ export default function App() {
           if (data.models && data.models.length > 0) {
             setAvailableModels(data.models);
             if (!data.models.includes(selectedModel) || selectedModel.includes('1.5') || selectedModel.includes('1.0')) {
-              const fallback = data.models.find((m: string) => m.includes('flash')) || data.models[0] || 'gemini-2.5-flash';
+              const fallback = data.models.find((m: string) => m.includes('flash')) || data.models[0] || 'gemini-3.8-flash';
               setSelectedModel(fallback);
               localStorage.setItem('cheat_clip_selected_model', fallback);
             }
@@ -814,7 +801,7 @@ export default function App() {
     }, 600);
 
     return () => clearTimeout(delayDebounce);
-  }, [apiKey]);
+  }, [apiKey, aiProvider]);
 
   // Sync marked clips with local storage based on active video ID
   useEffect(() => {
@@ -913,7 +900,7 @@ export default function App() {
 
           entries.push({
             video_id,
-            title: data.title,
+            title: data.analysis_mode === 'football' ? `Football · ${data.title}` : data.title,
             duration_pref,
             clip_count: data.clips?.length || 0,
             analyzed_at,
@@ -948,12 +935,15 @@ export default function App() {
     if (!raw) return;
     try {
       const data: AnalyzeResponse = JSON.parse(raw);
+      setAnalysisMode(data.analysis_mode || 'regular');
+      setFootballVersions(data.football_versions || 1);
 
       const isGDrive = data.source_type === 'gdrive' || entry.source_type === 'gdrive' || entry.video_id.startsWith('gdrive_');
       const isUpload = data.source_type === 'upload' || entry.source_type === 'upload' || entry.video_id.startsWith('upload_');
 
       if (isGDrive) {
         setSourceMode('gdrive');
+        setAnalysisMode('regular');
         setUrl('');
         const gdriveIdMatch = entry.video_id.match(/gdrive_([a-zA-Z0-9_-]+)/);
         const gdriveId = gdriveIdMatch ? gdriveIdMatch[1] : '';
@@ -965,6 +955,7 @@ export default function App() {
         setUploadedVideoFile(null);
       } else if (isUpload) {
         setSourceMode('upload');
+        setAnalysisMode('regular');
         setUrl('');
         setGdriveUrl('');
         setUploadedVideoInfo({
@@ -1126,6 +1117,7 @@ export default function App() {
   };
 
   const initPlayer = (videoId: string, forceRecreate = false) => {
+    if (document.querySelector('.football-results-summary')) { destroyPlayer(); return; }
     if (!videoId || videoId.startsWith('upload_') || videoId.startsWith('gdrive_')) {
       return;
     }
@@ -1348,7 +1340,11 @@ export default function App() {
     }
 
     // Require an API key before making any request
-    if (!apiKey.trim()) {
+    if (aiProvider === 'chatgpt' && !chatgpt.ready) {
+      setError(language === 'id' ? 'Hubungkan ChatGPT dan pilih model terlebih dahulu.' : 'Connect ChatGPT and select an available model first.');
+      return;
+    }
+    if (aiProvider === 'gemini' && !apiKey.trim()) {
       setError(t.errors.apiKeyRequired);
       return;
     }
@@ -1356,7 +1352,7 @@ export default function App() {
     let rangeStartSecs: number | undefined = undefined;
     let rangeEndSecs: number | undefined = undefined;
 
-    if (rangeType === 'custom') {
+    if (!footballMode && rangeType === 'custom') {
       const parsedStart = parseTimeToSeconds(customRangeStart);
       const parsedEnd = parseTimeToSeconds(customRangeEnd);
 
@@ -1378,7 +1374,7 @@ export default function App() {
       }
     }
 
-    if (subtitlesSource === 'manual' && !manualSubtitlesContent.trim()) {
+    if (!footballMode && subtitlesSource === 'manual' && !manualSubtitlesContent.trim()) {
       setError(t.errors.chooseSubtitleFile);
       return;
     }
@@ -1401,7 +1397,7 @@ export default function App() {
       setCurrentStep(1);
       setStepProgress({ 1: 20, 2: 0, 3: 0, 4: 0 });
       setOverallProgress(5);
-      setActiveProcessingModel(selectedModel);
+      setActiveProcessingModel(effectiveModel);
 
       if (!currentVideoInfo && uploadedVideoFile) {
         setIsUploadingVideo(true);
@@ -1487,10 +1483,10 @@ export default function App() {
     // Check localStorage cache first to avoid redundant API/Gemini processing (for YouTube URLs)
     if (sourceMode === 'youtube' && videoId) {
       const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
-      const modelSuffix = `_model_${selectedModel}`;
+      const modelSuffix = `_model_${effectiveModel}${providerCacheSuffix}`;
       const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
       const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
-      const cacheKey = `cheat_clip_cache_${videoId}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+      const cacheKey = `cheat_clip_cache_${videoId}_${effectiveDuration}${modeSuffix}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
 
       const cachedData = localStorage.getItem(cacheKey);
       if (cachedData) {
@@ -1553,7 +1549,7 @@ export default function App() {
     const isGDrive = isGoogleDriveUrl(targetAnalyzeUrl);
     setAiStage(isGDrive ? 'Connecting to Google Drive' : 'Initializing Analysis Pipeline');
     setAiDetail(sourceMode === 'upload' ? 'Inspecting local video container & audio track...' : isGDrive ? 'Connecting to Google Drive and resolving video...' : 'Connecting to YouTube and resolving media stream metadata...');
-    setActiveProcessingModel(selectedModel);
+    setActiveProcessingModel(effectiveModel);
     setLoadingDetails(sourceMode === 'upload' ? 'Inspecting local video file...' : isGDrive ? 'Connecting to Google Drive...' : 'Connecting to YouTube...');
 
     let resultData: AnalyzeResponse | null = null;
@@ -1565,20 +1561,28 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: targetAnalyzeUrl,
-          duration: durationPref,
-          api_key: apiKey.trim() || undefined,
-          model: selectedModel,
+          duration: effectiveDuration,
+          analysis_mode: analysisMode,
+          football_versions: footballVersions,
+          provider: aiProvider,
+          chatgpt_account_id: aiProvider === 'chatgpt' ? chatgpt.status.account_id : undefined,
+          api_key: aiProvider === 'gemini' ? apiKey.trim() || undefined : undefined,
+          model: effectiveModel,
           custom_prompt: customPrompt.trim() || undefined,
           range_start: rangeStartSecs,
           range_end: rangeEndSecs,
           subtitles: subtitlesSource === 'manual' ? manualSubtitlesContent : undefined,
           subtitles_filename: subtitlesSource === 'manual' ? manualSubtitlesFileName : undefined,
-          transcript_language: subtitlesSource === 'youtube' ? transcriptLanguage : undefined,
+          transcript_language: footballMode ? language : (subtitlesSource === 'youtube' ? transcriptLanguage : undefined),
           target_clip_count: clipCountMode === 'auto' ? 'auto' : targetClipCount,
           cookies: userCookies || undefined,
         }),
       });
 
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        throw new Error(typeof failure.detail === 'string' ? failure.detail : `Analysis failed (${response.status}).`);
+      }
       if (!response.body) throw new Error('No response stream from server.');
 
       const reader = response.body.getReader();
@@ -1677,11 +1681,11 @@ export default function App() {
       if (resultData.video_id) {
         try {
           const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
-          const modelSuffix = `_model_${selectedModel}`;
+          const modelSuffix = `_model_${effectiveModel}${providerCacheSuffix}`;
           const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
           const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
-          const targetCacheKey = `cheat_clip_cache_${resultData.video_id}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
-          const tsKey = `cheat_clip_ts_${resultData.video_id}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+          const targetCacheKey = `cheat_clip_cache_${resultData.video_id}_${effectiveDuration}${modeSuffix}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+          const tsKey = `cheat_clip_ts_${resultData.video_id}_${effectiveDuration}${modeSuffix}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
           
           // Ensure persisted cache stores durable server URL, not temporary blob URL
           const persistData = {
@@ -1732,7 +1736,7 @@ export default function App() {
         msg.includes('not running')
       ) {
         setError(
-          '🔌 Backend API Server is unreachable (Port 8000).\n' +
+          ' Backend API Server is unreachable (Port 8000).\n' +
           'Please ensure the full app is running in your terminal (`npm run dev`).\n' +
           'If Python dependencies were not installed yet, run: `pip install -r requirements.txt`'
         );
@@ -1967,7 +1971,7 @@ export default function App() {
           ...prev,
           [clipKey]: { status: 'ready' }
         }));
-        setToastMessage(`✅ ${clip.title} (raw)`);
+        setToastMessage(` ${clip.title} (raw)`);
         setTimeout(() => {
           setClipDownloadStates(prev => ({
             ...prev,
@@ -2052,7 +2056,7 @@ export default function App() {
                 ...prev,
                 [clipKey]: { status: 'ready' }
               }));
-              setToastMessage(`✅ ${clip.title} (raw)`);
+              setToastMessage(` ${clip.title} (raw)`);
               const a = document.createElement("a");
               a.href = statusData.download_url;
               a.download = statusData.filename || `${clip.title} (raw).mp4`;
@@ -2210,7 +2214,7 @@ Transcript:
               setCopyTimestampScope('all');
             }}
           >
-            <span>🌐 {t.results.copyScopeAll}</span>
+            <span><Icon name="globe" />{t.results.copyScopeAll}</span>
             <span className="timestamp-scope-count">{totalCount}</span>
           </button>
           <button
@@ -2221,15 +2225,14 @@ Transcript:
               setCopyTimestampScope('marked');
             }}
           >
-            <span>🔖 {t.results.copyScopeMarked}</span>
+            <span><Icon name="bookmark" />{t.results.copyScopeMarked}</span>
             <span className="timestamp-scope-count">{markedCount}</span>
           </button>
         </div>
 
         {/* Empty notice if marked is selected but no clips are marked */}
         {copyTimestampScope === 'marked' && markedCount === 0 && (
-          <div className="timestamp-menu-empty-notice">
-            ⚠️ {t.results.noMarkedClipsNotice}
+          <div className="timestamp-menu-empty-notice"><Icon name="warning" />{t.results.noMarkedClipsNotice}
           </div>
         )}
 
@@ -2267,7 +2270,7 @@ Transcript:
           </span>
         </button>
 
-        <div style={{ height: '1px', background: 'rgba(255, 255, 255, 0.07)', margin: '0.15rem 0' }} />
+        <div style={{ height: '1px', background: "rgba(35, 43, 57, 0.039)", margin: '0.15rem 0' }} />
 
         <button
           type="button"
@@ -2451,9 +2454,7 @@ Transcript:
       {/* Toast Notification */}
       {toastMessage && (
         <div className="toast-msg" role="status" aria-live="polite">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ flexShrink: 0 }}>
-            <polyline points="20 6 9 17 4 12"></polyline>
-          </svg>
+          <Icon name="check" />
           <span className="toast-text">{toastMessage}</span>
           <button
             type="button"
@@ -2470,20 +2471,18 @@ Transcript:
       {/* Header Area */}
       <header className="app-header">
         <div className="header-logo">
-          <span className="logo-emoji">⚡</span>
+          <span className="cliploop-mark"><Icon name="loop" size={28} /></span>
           <div>
             <div className="logo-title-row">
-              <h1 className="text-gradient logo-title">CHEAT CLIP</h1>
-              <span className="pro-badge" title="Cheat Clip Pro Edition">
-                <svg className="pro-badge-icon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M5 16L3 5L8.5 10L12 4L15.5 10L21 5L19 16H5M19 19C19 19.6 18.6 20 18 20H6C5.4 20 5 19.6 5 19V17H19V19Z" />
-                </svg>
-                PRO
-              </span>
+              <h1 className="logo-title">ClipLoop</h1>
+
             </div>
-            <p className="header-subtitle">{t.header.subtitle}</p>
+            <p className="header-subtitle">Your video workspace</p>
           </div>
         </div>
+        <nav className="workspace-navigation" aria-label="Workspace">
+          {history.length > 0 && <a href="#library" className="workspace-nav-link">{language === 'id' ? 'Koleksi' : 'Library'}</a>}
+        </nav>
         <div className="header-nav" style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
           <button
             type="button"
@@ -2494,23 +2493,23 @@ Transcript:
               fontSize: '0.8rem',
               fontWeight: 600,
               borderRadius: '8px',
-              background: hasCookies ? 'rgba(34, 197, 94, 0.15)' : 'rgba(255, 255, 255, 0.05)',
-              border: hasCookies ? '1px solid rgba(34, 197, 94, 0.45)' : '1px solid rgba(255, 255, 255, 0.1)',
-              color: hasCookies ? '#4ade80' : 'var(--text-secondary)',
+              background: hasCookies ? 'rgba(34, 197, 94, 0.15)' : "rgba(35, 43, 57, 0.028)",
+              border: hasCookies ? '1px solid rgba(34, 197, 94, 0.45)' : "1px solid rgba(35, 43, 57, 0.055)",
+              color: hasCookies ? "#18865b" : 'var(--text-secondary)',
               display: 'flex',
               alignItems: 'center',
               gap: '0.45rem',
               cursor: 'pointer',
               transition: 'all 0.2s ease',
-              boxShadow: hasCookies ? '0 0 10px rgba(34, 197, 94, 0.15)' : 'none'
+              boxShadow: hasCookies ? "none" : 'none'
             }}
             title={hasCookies ? t.header.cookiesTooltipActive : t.header.cookiesTooltipSetup}
           >
-            <span>🍪 {t.header.cookiesBtn}</span>
+            <span><Icon name="key" />{t.header.cookiesBtn}</span>
             <span style={{ fontSize: '0.75rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
               {hasCookies ? (
                 <>
-                  <span style={{ color: '#22c55e', fontSize: '0.85rem' }}>✓</span>
+                  <span style={{ color: "#18865b", fontSize: '0.85rem' }}>✓</span>
                   <span>{t.header.cookiesStatusActive}</span>
                 </>
               ) : (
@@ -2521,78 +2520,38 @@ Transcript:
               )}
             </span>
           </button>
-          {allowAppUpdates && (
-            <button
-              type="button"
-              className="cookie-header-btn"
-              onClick={() => setShowGlobalClearModal(true)}
-              disabled={isClearingGlobalTemp}
-              style={{
-                padding: '0.45rem 0.85rem',
-                fontSize: '0.8rem',
-                fontWeight: 600,
-                borderRadius: '8px',
-                background: 'rgba(255, 255, 255, 0.05)',
-                border: '1px solid rgba(255, 255, 255, 0.1)',
-                color: 'var(--text-secondary)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '0.4rem',
-                cursor: isClearingGlobalTemp ? 'not-allowed' : 'pointer',
-                transition: 'all 0.2s ease'
-              }}
-              title={t.header.clearTempTooltip}
-            >
-              <span>🧹 {isClearingGlobalTemp ? t.header.clearingTempBtn : t.header.clearTempBtn}</span>
-            </button>
-          )}
-          {allowAppUpdates && (
-            <button
-              type="button"
-              className="cookie-header-btn"
-              onClick={() => setIsUpdateModalOpen(true)}
-              style={{
-                padding: '0.45rem 0.85rem',
-                fontSize: '0.8rem',
-                fontWeight: 600,
-                borderRadius: '8px',
-                background: 'rgba(255, 255, 255, 0.05)',
-                border: '1px solid rgba(255, 255, 255, 0.1)',
-                color: 'var(--text-secondary)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '0.4rem',
-                cursor: 'pointer',
-                transition: 'all 0.2s ease'
-              }}
-              title={t.header.updateBtnTooltip}
-            >
-              <span>🔄 {t.header.updateBtn}</span>
-            </button>
-          )}
           <LanguageSwitcher />
-          <a
-            href="https://tako.id/johansa"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="glowing-btn"
-            style={{
-              padding: '0.5rem 1rem',
-              fontSize: '0.8rem',
-              borderRadius: '8px',
-              textDecoration: 'none',
-              boxShadow: '0 4px 12px rgba(255, 94, 58, 0.2)',
-              background: 'linear-gradient(135deg, var(--secondary) 0%, #f43f5e 100%)'
-            }}
-          >
-            🐈‍⬛ {t.header.supportProject}
-          </a>
         </div>
       </header>
 
+      <div className="workspace-intro">
+        <span className="workspace-eyebrow">{language === 'id' ? 'RUANG KREASI' : 'YOUR WORKSPACE'}</span>
+        <h2>{language === 'id' ? 'Momen terbaik. Cerita baru.' : 'Great moments. New stories.'}</h2>
+        <p>{language === 'id' ? 'Temukan, edit, dan rangkai momen favoritmu menjadi video yang siap dibagikan.' : 'Find your best moments. Make them yours. Share something worth watching.'}</p>
+      </div>
       {/* Main Form controls panel */}
-      <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+      <section id="create" className="glass-panel create-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+        <div className="panel-heading"><div><h2>{language === 'id' ? 'Proyek baru' : 'New project'}</h2><p>{language === 'id' ? 'Mulai dari sebuah video.' : 'Start with a video.'}</p></div><span className="quiet-badge">{language === 'id' ? 'Bantuan AI' : 'AI assisted'}</span></div>
         <form onSubmit={handleAnalyze} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+          <fieldset className="clip-mode-fieldset" disabled={loading} style={{ border: 0, padding: 0, margin: 0 }}>
+            <legend style={{ fontWeight: 600, marginBottom: '0.65rem' }}>{language === 'id' ? 'Mode Klip' : 'Clip Mode'}</legend>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              {(['regular', 'football'] as const).map(mode => (
+                <button key={mode} type="button" aria-pressed={analysisMode === mode}
+                  className={`source-tab-btn ${analysisMode === mode ? 'active' : ''}`}
+                  style={{ padding: '0.7rem 1.2rem', borderRadius: '10px', cursor: 'pointer', fontWeight: 600, color: analysisMode === mode ? "var(--text-primary)" : 'var(--text-secondary)', background: analysisMode === mode ? 'rgba(16,185,129,0.2)' : "rgba(35, 43, 57, 0.017)", border: analysisMode === mode ? "1px solid #18865b" : '1px solid var(--border-color)' }}
+                  onClick={() => { setAnalysisMode(mode); setError(null); if (mode === 'football') setSourceMode('youtube'); }}>
+                  {mode === 'football' ? (language === 'id' ? ' Sepak Bola' : ' Football') : (language === 'id' ? 'Reguler' : 'Regular')}
+                </button>
+              ))}
+            </div>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.65rem', lineHeight: 1.5 }}>
+              {footballMode
+                ? (language === 'id' ? 'Semua gol dalam satu highlight. Maksimal 3 menit per video.' : 'All goals in one highlight. Maximum three minutes per video.')
+                : (language === 'id' ? 'Temukan percakapan, kutipan, dan cerita yang layak dibagikan.' : 'Find conversations, quotes, and interesting moments as usual.')}
+            </p>
+
+          </fieldset>
           {/* Source Selector Tabs: YouTube vs Google Drive vs Upload Video File */}
           <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.25rem', flexWrap: 'wrap' }}>
             {/* YouTube Tab */}
@@ -2610,29 +2569,28 @@ Transcript:
                 gap: '0.5rem',
                 padding: '0.55rem 1.1rem',
                 borderRadius: '10px',
-                border: sourceMode === 'youtube' ? '1px solid rgba(239, 68, 68, 0.4)' : '1px solid rgba(255,255,255,0.08)',
-                background: sourceMode === 'youtube' ? 'linear-gradient(135deg, rgba(239, 68, 68, 0.2) 0%, rgba(220, 38, 38, 0.08) 100%)' : 'rgba(255,255,255,0.03)',
-                color: sourceMode === 'youtube' ? '#fff' : 'var(--text-secondary)',
+                border: sourceMode === 'youtube' ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(35, 43, 57, 0.044)",
+                background: sourceMode === 'youtube' ? "var(--bg-surface-hover)" : "rgba(35, 43, 57, 0.017)",
+                color: sourceMode === 'youtube' ? "var(--text-primary)" : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: 600,
                 fontSize: '0.85rem',
                 transition: 'all 0.2s ease',
-                boxShadow: sourceMode === 'youtube' ? '0 0 15px rgba(239, 68, 68, 0.2)' : 'none'
+                boxShadow: 'none'
               }}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style={{ color: '#ef4444' }}>
-                <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
-              </svg>
+              <Icon name="video" />
               {t.form.tabYoutube}
             </button>
 
             {/* Google Drive Tab */}
-            <button
+            {!footballMode && <button
               type="button"
               id="source-mode-gdrive"
               className={`source-tab-btn ${sourceMode === 'gdrive' ? 'active' : ''}`}
               onClick={() => {
                 setSourceMode('gdrive');
+        setAnalysisMode('regular');
                 setError(null);
               }}
               style={{
@@ -2641,34 +2599,28 @@ Transcript:
                 gap: '0.5rem',
                 padding: '0.55rem 1.1rem',
                 borderRadius: '10px',
-                border: sourceMode === 'gdrive' ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid rgba(255,255,255,0.08)',
-                background: sourceMode === 'gdrive' ? 'linear-gradient(135deg, rgba(16, 185, 129, 0.2) 0%, rgba(5, 150, 105, 0.08) 100%)' : 'rgba(255,255,255,0.03)',
-                color: sourceMode === 'gdrive' ? '#fff' : 'var(--text-secondary)',
+                border: sourceMode === 'gdrive' ? '1px solid rgba(16, 185, 129, 0.45)' : "1px solid rgba(35, 43, 57, 0.044)",
+                background: sourceMode === 'gdrive' ? "var(--bg-surface-hover)" : "rgba(35, 43, 57, 0.017)",
+                color: sourceMode === 'gdrive' ? "var(--text-primary)" : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: 600,
                 fontSize: '0.85rem',
                 transition: 'all 0.2s ease',
-                boxShadow: sourceMode === 'gdrive' ? '0 0 15px rgba(16, 185, 129, 0.2)' : 'none'
+                boxShadow: 'none'
               }}
             >
-              <svg width="17" height="17" viewBox="0 0 87.3 78" fill="none">
-                <path d="m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8H0c0 1.55.4 3.1 1.2 4.5z" fill="#0066da"/>
-                <path d="m43.65 25-13.75-23.8c-1.35.8-2.5 1.9-3.3 3.3l-25.4 44c-.8 1.4-1.2 2.95-1.2 4.5h27.5z" fill="#00ac47"/>
-                <path d="m73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5H59.8l5.85 10.1z" fill="#ea4335"/>
-                <path d="m43.65 25 13.75-23.8c-1.35-.8-2.9-1.2-4.5-1.2h-18.5c-1.6 0-3.15.45-4.5 1.2z" fill="#00832d"/>
-                <path d="m59.8 53h27.5c0-1.55-.4-3.1-1.2-4.5l-25.4-44c-.8-1.4-1.95-2.5-3.3-3.3l-13.75 23.8z" fill="#ffba00"/>
-                <path d="m73.55 76.8c1.35 0 2.9-.4 4.25-1.2l-14.1-22.6H27.5l13.75 23.8h32.3z" fill="#2684fc"/>
-              </svg>
+              <Icon name="cloud" />
               {t.form.tabGdrive}
-            </button>
+            </button>}
 
             {/* Upload Video File Tab */}
-            <button
+            {!footballMode && <button
               type="button"
               id="source-mode-upload"
               className={`source-tab-btn ${sourceMode === 'upload' ? 'active' : ''}`}
               onClick={() => {
                 setSourceMode('upload');
+        setAnalysisMode('regular');
                 setError(null);
               }}
               style={{
@@ -2677,23 +2629,19 @@ Transcript:
                 gap: '0.5rem',
                 padding: '0.55rem 1.1rem',
                 borderRadius: '10px',
-                border: sourceMode === 'upload' ? '1px solid rgba(59, 130, 246, 0.4)' : '1px solid rgba(255,255,255,0.08)',
-                background: sourceMode === 'upload' ? 'linear-gradient(135deg, rgba(59, 130, 246, 0.2) 0%, rgba(37, 99, 235, 0.08) 100%)' : 'rgba(255,255,255,0.03)',
-                color: sourceMode === 'upload' ? '#fff' : 'var(--text-secondary)',
+                border: sourceMode === 'upload' ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(35, 43, 57, 0.044)",
+                background: sourceMode === 'upload' ? "var(--bg-surface-hover)" : "rgba(35, 43, 57, 0.017)",
+                color: sourceMode === 'upload' ? "var(--text-primary)" : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: 600,
                 fontSize: '0.85rem',
                 transition: 'all 0.2s ease',
-                boxShadow: sourceMode === 'upload' ? '0 0 15px rgba(59, 130, 246, 0.2)' : 'none'
+                boxShadow: 'none'
               }}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: '#3b82f6' }}>
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="17 8 12 3 7 8"></polyline>
-                <line x1="12" y1="3" x2="12" y2="15"></line>
-              </svg>
+              <Icon name="upload" />
               {t.form.tabUpload}
-            </button>
+            </button>}
           </div>
 
           {/* YouTube input mode */}
@@ -2721,16 +2669,12 @@ Transcript:
                 >
                   {loading ? (
                     <>
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon" style={{ animation: 'spin 1s linear infinite' }}>
-                        <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                      </svg>
+                      <Icon name="loader" className="spinner-icon" />
                       {t.form.processing}
                     </>
                   ) : (
                     <>
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                        <polygon points="5 3 19 12 5 21 5 3"></polygon>
-                      </svg>
+                      <Icon name="play" />
                       {t.form.hackClips}
                     </>
                   )}
@@ -2764,23 +2708,18 @@ Transcript:
                 >
                   {loading ? (
                     <>
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon" style={{ animation: 'spin 1s linear infinite' }}>
-                        <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                      </svg>
+                      <Icon name="loader" className="spinner-icon" />
                       {t.form.processing}
                     </>
                   ) : (
                     <>
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                        <polygon points="5 3 19 12 5 21 5 3"></polygon>
-                      </svg>
+                      <Icon name="play" />
                       {t.form.hackClips}
                     </>
                   )}
                 </button>
               </div>
-              <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', lineHeight: 1.3, fontWeight: 400 }}>
-                💡 {t.form.gdriveNotice}
+              <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', lineHeight: 1.3, fontWeight: 400 }}><Icon name="info" />{t.form.gdriveNotice}
               </span>
             </div>
           )}
@@ -2829,8 +2768,8 @@ Transcript:
                     gap: '0.85rem',
                     padding: '2.5rem 1.5rem',
                     borderRadius: '14px',
-                    border: isDragOverVideo ? '2px dashed #3b82f6' : '2px dashed rgba(255, 255, 255, 0.15)',
-                    background: isDragOverVideo ? 'rgba(59, 130, 246, 0.12)' : 'rgba(255, 255, 255, 0.02)',
+                    border: isDragOverVideo ? "2px dashed var(--primary)" : "2px dashed rgba(35, 43, 57, 0.083)",
+                    background: isDragOverVideo ? "rgba(32, 109, 230, 0.12)" : "rgba(35, 43, 57, 0.011)",
                     cursor: 'pointer',
                     transition: 'all 0.25s ease'
                   }}
@@ -2839,16 +2778,13 @@ Transcript:
                     width: '56px',
                     height: '56px',
                     borderRadius: '50%',
-                    background: 'rgba(59, 130, 246, 0.15)',
+                    background: "rgba(32, 109, 230, 0.15)",
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    color: '#60a5fa'
+                    color: "var(--primary)"
                   }}>
-                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <polygon points="23 7 16 12 23 17 23 7"></polygon>
-                      <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-                    </svg>
+                    <Icon name="settings" />
                   </div>
                   <div style={{ textAlign: 'center' }}>
                     <div style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.25rem' }}>
@@ -2865,9 +2801,9 @@ Transcript:
                       marginTop: '0.25rem',
                       padding: '0.45rem 1.2rem',
                       borderRadius: '8px',
-                      background: 'rgba(59, 130, 246, 0.2)',
-                      border: '1px solid rgba(59, 130, 246, 0.4)',
-                      color: '#93c5fd',
+                      background: "rgba(32, 109, 230, 0.18)",
+                      border: "1px solid rgba(32, 109, 230, 0.18)",
+                      color: "var(--text-primary)",
                       fontSize: '0.82rem',
                       fontWeight: 600
                     }}
@@ -2882,8 +2818,8 @@ Transcript:
                   justifyContent: 'space-between',
                   padding: '1.25rem 1.5rem',
                   borderRadius: '12px',
-                  background: 'rgba(59, 130, 246, 0.08)',
-                  border: '1px solid rgba(59, 130, 246, 0.25)',
+                  background: "rgba(32, 109, 230, 0.08)",
+                  border: "1px solid rgba(32, 109, 230, 0.18)",
                   flexWrap: 'wrap',
                   gap: '1rem'
                 }}>
@@ -2892,17 +2828,14 @@ Transcript:
                       width: '44px',
                       height: '44px',
                       borderRadius: '10px',
-                      background: 'rgba(59, 130, 246, 0.2)',
+                      background: "rgba(32, 109, 230, 0.18)",
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      color: '#60a5fa',
+                      color: "var(--primary)",
                       flexShrink: 0
                     }}>
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <polygon points="23 7 16 12 23 17 23 7"></polygon>
-                        <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-                      </svg>
+                      <Icon name="settings" />
                     </div>
                     <div style={{ minWidth: 0 }}>
                       <div style={{
@@ -2917,13 +2850,13 @@ Transcript:
                       </div>
                       <div style={{ display: 'flex', gap: '0.5rem', fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.2rem', alignItems: 'center' }}>
                         {uploadedVideoFile && (
-                          <span>📦 {(uploadedVideoFile.size / (1024 * 1024)).toFixed(1)} MB</span>
+                          <span><Icon name="video" />{(uploadedVideoFile.size / (1024 * 1024)).toFixed(1)} MB</span>
                         )}
                         {uploadedVideoInfo && uploadedVideoInfo.duration > 0 && (
-                          <span>⏱ {Math.round(uploadedVideoInfo.duration)}s</span>
+                          <span><Icon name="clock" />{Math.round(uploadedVideoInfo.duration)}s</span>
                         )}
                         <span>•</span>
-                        <span style={{ color: '#10b981', fontWeight: 600 }}>✨ Whisper AI Auto-Transcribe</span>
+                        <span style={{ color: "#18865b", fontWeight: 600 }}> Whisper AI Auto-Transcribe</span>
                       </div>
                     </div>
                   </div>
@@ -2940,8 +2873,8 @@ Transcript:
                       style={{
                         padding: '0.5rem 1rem',
                         borderRadius: '8px',
-                        background: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.1)',
+                        background: "rgba(35, 43, 57, 0.028)",
+                        border: "1px solid rgba(35, 43, 57, 0.055)",
                         color: 'var(--text-secondary)',
                         fontSize: '0.8rem',
                         fontWeight: 600,
@@ -2959,23 +2892,17 @@ Transcript:
                     >
                       {isUploadingVideo ? (
                         <>
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon" style={{ animation: 'spin 1s linear infinite' }}>
-                            <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                          </svg>
+                          <Icon name="loader" className="spinner-icon" />
                           {t.form.uploadingVideo}
                         </>
                       ) : loading ? (
                         <>
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon" style={{ animation: 'spin 1s linear infinite' }}>
-                            <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                          </svg>
+                          <Icon name="loader" className="spinner-icon" />
                           {t.form.processing}
                         </>
                       ) : (
                         <>
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                            <polygon points="5 3 19 12 5 21 5 3"></polygon>
-                          </svg>
+                          <Icon name="loader" className="spinner-icon" />
                           {t.form.hackClips}
                         </>
                       )}
@@ -2988,17 +2915,28 @@ Transcript:
 
           <div className="form-settings-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.5rem' }}>
             {/* Card 1: AI Engine Configuration */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.02)', border: '1px solid rgba(255, 255, 255, 0.04)' }}>
-              <h3 style={{ fontSize: '0.9rem', color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}>
-                🤖 {t.form.aiSettingsTitle}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: '12px', background: "rgba(35, 43, 57, 0.011)", border: "1px solid rgba(35, 43, 57, 0.022)" }}>
+              <h3 style={{ fontSize: '0.9rem', color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}><Icon name="info" />{t.form.aiSettingsTitle}
               </h3>
               
-              {/* API Key input — required */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              <label className="ai-provider-label">
+                <span>{language === 'id' ? 'Penyedia AI' : 'AI provider'}</span>
+                <select id="ai-provider" className="form-input" value={aiProvider} disabled={loading}
+                  onChange={event => {
+                    const value = event.target.value as 'gemini' | 'chatgpt';
+                    setAiProvider(value); localStorage.setItem('cliploop_ai_provider', value); setError(null);
+                  }}>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="chatgpt">ChatGPT</option>
+                </select>
+              </label>
+              {aiProvider === 'chatgpt' && <ChatGPTConnection connection={chatgpt} language={language} disabled={loading} />}
+              {/* Gemini API key */}
+              {aiProvider === 'gemini' && <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
                   <span>
                     {t.form.apiKeyLabel}
-                    <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 700, color: '#f87171', background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: '4px', padding: '0.1rem 0.35rem', letterSpacing: '0.04em' }}>{t.form.apiKeyRequired}</span>
+                    <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 700, color: "#c53b3b", background: "rgba(32, 109, 230, 0.12)", border: "1px solid rgba(32, 109, 230, 0.18)", borderRadius: '4px', padding: '0.1rem 0.35rem', letterSpacing: '0.04em' }}>{t.form.apiKeyRequired}</span>
                   </span>
                   <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
                     <a
@@ -3007,10 +2945,9 @@ Transcript:
                       rel="noopener noreferrer"
                       style={{ color: 'var(--primary)', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)' }}
                       className="action-link-btn"
-                    >
-                      🔑 {t.form.getFreeKey}
+                    ><Icon name="key" />{t.form.getFreeKey}
                     </a>
-                    <span style={{ color: 'rgba(255,255,255,0.15)', fontSize: '0.75rem' }}>|</span>
+                    <span style={{ color: "rgba(29, 32, 39, 0.55)", fontSize: '0.75rem' }}>|</span>
                     <span
                       onClick={() => setShowApiKey(!showApiKey)}
                       style={{ cursor: 'pointer', color: 'var(--primary)', fontSize: '0.75rem' }}
@@ -3035,60 +2972,71 @@ Transcript:
                   style={{ height: '42px' }}
                 />
                 {!apiKey.trim() && (
-                  <span style={{ fontSize: '0.75rem', color: '#f87171', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
+                  <span style={{ fontSize: '0.75rem', color: "#c53b3b", display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                    <Icon name="settings" />
                     {t.form.apiKeyErrorHint}
                   </span>
                 )}
-              </div>
+              </div>}
 
               {/* AI Model Selection */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '1rem' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1, minWidth: 0 }}>
                 <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
                   <span>{t.form.aiModelLabel}</span>
-                  {loadingModels && (
-                    <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}>
-                      ⌛ {t.form.fetchingModels}
+                  {(aiProvider === 'chatgpt' ? chatgpt.loadingModels : loadingModels) && (
+                    <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}><Icon name="clock" />{t.form.fetchingModels}
                     </span>
                   )}
                 </label>
                 <select
                   className="form-input"
-                  value={selectedModel}
+                  value={effectiveModel}
                   onChange={(e) => {
+                    if (aiProvider === 'chatgpt') { chatgpt.chooseModel(e.target.value); return; }
                     setSelectedModel(e.target.value);
                     localStorage.setItem('cheat_clip_selected_model', e.target.value);
                   }}
-                  disabled={loading}
-                  style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: '8px' }}
+                  disabled={loading || (aiProvider === 'chatgpt' && (chatgpt.loadingModels || !chatgpt.models.length))}
+                  style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: "rgba(35, 43, 57, 0.017)", border: '1px solid var(--border-color)', borderRadius: '8px' }}
                 >
-                  {availableModels.length > 0 ? (
+                  {aiProvider === 'chatgpt' ? (
+                    chatgpt.models.length ? chatgpt.models.map(item => <option key={item.slug} value={item.slug}>{item.display_name}</option>) :
+                    <option value="">{language === 'id' ? 'Hubungkan akun untuk melihat model' : 'Connect an account to see models'}</option>
+                  ) : availableModels.length > 0 ? (
                     availableModels.map((m) => (
-                      <option key={m} value={m} style={{ background: '#0d1324', color: '#fff' }}>
+                      <option key={m} value={m} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>
                         {m}
                       </option>
                     ))
                   ) : (
                     <>
-                      <option value="gemini-2.5-flash" style={{ background: '#0d1324', color: '#fff' }}>gemini-2.5-flash (Fast & recommended - Free tier friendly)</option>
-                      <option value="gemini-2.5-flash-lite" style={{ background: '#0d1324', color: '#fff' }}>gemini-2.5-flash-lite (Ultra-fast & lightweight)</option>
-                      <option value="gemini-2.0-flash" style={{ background: '#0d1324', color: '#fff' }}>gemini-2.0-flash (Fast & responsive)</option>
-                      <option value="gemini-2.0-flash-lite" style={{ background: '#0d1324', color: '#fff' }}>gemini-2.0-flash-lite (Lightweight flash)</option>
-                      <option value="gemini-1.5-flash" style={{ background: '#0d1324', color: '#fff' }}>gemini-1.5-flash (Fallback flash)</option>
-                      <option value="gemini-2.5-pro" style={{ background: '#0d1324', color: '#fff' }}>gemini-2.5-pro (Creative & complex - High quota)</option>
+                      <option value="gemini-3.8-flash" style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>gemini-3.8-flash</option>
                     </>
                   )}
                 </select>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem' }}>
-                  💡 <strong>{t.form.resilienceTip}</strong> {t.form.resilienceDesc}
-                </span>
+                  </div>
+                  {footballMode && <label htmlFor="football-versions" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1, minWidth: 0, fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    <span>{language === 'id' ? 'Jumlah Video Hasil' : 'Output Videos'}</span>
+                    <select id="football-versions" className="form-input" value={footballVersions}
+                      disabled={loading}
+                      onChange={event => setFootballVersions(Number(event.target.value) as 1 | 2)}
+                      style={{ padding: '0.6rem 0.75rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: "rgba(35, 43, 57, 0.017)", border: '1px solid var(--border-color)', borderRadius: '8px' }}>
+                      <option value={1} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>{language === 'id' ? '1 — Lengkap' : '1 — Full'}</option>
+                      <option value={2} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>{language === 'id' ? '2 — Lengkap + Ringkas' : '2 — Full + Compact'}</option>
+                    </select>
+                  </label>}
+                </div>
+                <details className="setup-help"><summary>{language === 'id' ? 'Tentang model AI' : 'About AI models'}</summary>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem' }}><Icon name="info" />{aiProvider === 'chatgpt' ? (language === 'id' ? 'Model mengikuti akses akun ChatGPT. Sepak bola dianalisis melalui gambar bertimestamp dan transkrip lokal; video perlu diunduh terlebih dahulu.' : 'Models depend on ChatGPT account access. Football uses timestamped images and a local transcript; the video must first be downloaded.') : <><strong>{t.form.resilienceTip}</strong> {t.form.resilienceDesc}</>}
+                </span></details>
               </div>
             </div>
 
             {/* Card 2: Clip Parameters & Focus */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.02)', border: '1px solid rgba(255, 255, 255, 0.04)' }}>
-              <h3 style={{ fontSize: '0.9rem', color: 'var(--secondary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}>
-                ⚡ {t.form.clipCustomizationTitle}
+            {!footballMode && <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: '12px', background: "rgba(35, 43, 57, 0.011)", border: "1px solid rgba(35, 43, 57, 0.022)" }}>
+              <h3 style={{ fontSize: '0.9rem', color: 'var(--secondary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}><Icon name="info" />{t.form.clipCustomizationTitle}
               </h3>
 
               {/* Preferred Duration Selector */}
@@ -3141,8 +3089,7 @@ Transcript:
                   </button>
                 </div>
                 {durationPref === 'auto' && (
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem' }}>
-                    💡 {t.form.durAutoTip}
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem' }}><Icon name="info" />{t.form.durAutoTip}
                   </span>
                 )}
               </div>
@@ -3173,8 +3120,8 @@ Transcript:
                     fontSize: '0.8rem',
                     fontWeight: 700,
                     color: 'var(--secondary)',
-                    background: 'rgba(255, 94, 58, 0.12)',
-                    border: '1px solid rgba(255, 94, 58, 0.3)',
+                    background: "rgba(32, 109, 230, 0.12)",
+                    border: "1px solid rgba(32, 109, 230, 0.18)",
                     borderRadius: '6px',
                     padding: '0.1rem 0.5rem'
                   }}>
@@ -3227,7 +3174,7 @@ Transcript:
                           flex: 1,
                           height: '6px',
                           borderRadius: '3px',
-                          background: 'rgba(255, 255, 255, 0.1)',
+                          background: "rgba(35, 43, 57, 0.055)",
                           outline: 'none',
                           cursor: 'pointer',
                           accentColor: 'var(--secondary)'
@@ -3235,21 +3182,19 @@ Transcript:
                       />
                       <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', width: '20px', textAlign: 'right' }}>50</span>
                     </div>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3 }}>
-                      💡 {t.form.clipCountTip(targetClipCount, targetClipCount <= 5 ? `${Math.max(1, targetClipCount - 1)}-${targetClipCount + 2}` : targetClipCount <= 10 ? `${Math.max(1, targetClipCount - 2)}-${targetClipCount + 3}` : `${targetClipCount - 5}-${targetClipCount + 5}`)}
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3 }}><Icon name="info" />{t.form.clipCountTip(targetClipCount, targetClipCount <= 5 ? `${Math.max(1, targetClipCount - 1)}-${targetClipCount + 2}` : targetClipCount <= 10 ? `${Math.max(1, targetClipCount - 2)}-${targetClipCount + 3}` : `${targetClipCount - 5}-${targetClipCount + 5}`)}
                     </span>
                   </>
                 ) : (
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem' }}>
-                    💡 {t.form.clipCountAutoTip}
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem' }}><Icon name="info" />{t.form.clipCountAutoTip}
                   </span>
                 )}
               </div>
-            </div>
+            </div>}
           </div>
 
           {/* Subtitles Source Section */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>
+          {!footballMode && <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>
             <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.subtitlesSource}</label>
             <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', cursor: 'pointer' }}>
@@ -3306,7 +3251,7 @@ Transcript:
                       gap: '0.5rem',
                       padding: '0.5rem 1rem',
                       cursor: 'pointer',
-                      background: 'rgba(255, 255, 255, 0.05)',
+                      background: "rgba(35, 43, 57, 0.028)",
                       border: '1px solid var(--border-color)',
                       borderRadius: '8px',
                       fontSize: '0.85rem',
@@ -3318,8 +3263,7 @@ Transcript:
                     {t.form.chooseSrtTxt}
                   </label>
                   {manualSubtitlesFileName && (
-                    <span style={{ fontSize: '0.85rem', color: 'var(--primary)', fontWeight: '500' }}>
-                      📄 {manualSubtitlesFileName}
+                    <span style={{ fontSize: '0.85rem', color: 'var(--primary)', fontWeight: '500' }}><Icon name="type" />{manualSubtitlesFileName}
                     </span>
                   )}
                 </div>
@@ -3327,10 +3271,10 @@ Transcript:
             </div>
 
             {subtitlesSource === 'youtube' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.25rem', padding: '0.75rem 0.9rem', background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border-color)', borderRadius: '10px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.25rem', padding: '0.75rem 0.9rem', background: "rgba(35, 43, 57, 0.011)", border: '1px solid var(--border-color)', borderRadius: '10px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <span>🌐</span>
+                    <span><Icon name="globe" /></span>
                     <span>{t.form.transcriptLanguage}</span>
                   </label>
                   <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
@@ -3346,8 +3290,7 @@ Transcript:
                       localStorage.setItem('cheat_clip_transcript_language', 'id');
                     }}
                     disabled={loading}
-                  >
-                    🇮🇩 {t.form.langIndonesian}
+                  ><Icon name="info" />{t.form.langIndonesian}
                   </button>
                   <button
                     type="button"
@@ -3357,22 +3300,20 @@ Transcript:
                       localStorage.setItem('cheat_clip_transcript_language', 'en');
                     }}
                     disabled={loading}
-                  >
-                    🇬🇧 {t.form.langEnglish}
+                  ><Icon name="info" />{t.form.langEnglish}
                   </button>
                 </div>
               </div>
             )}
 
             {subtitlesSource === 'youtube' && (
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', opacity: 0.8, display: 'block', marginTop: '0.15rem', lineHeight: '1.4' }}>
-                💡 <strong>{t.form.subtitlesTipTitle}</strong> {t.form.subtitlesTipDesc} <a href="https://downsub.com/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--secondary)', textDecoration: 'underline', fontWeight: '500' }}>downsub.com</a> {t.form.andUploadOption}
+              <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', opacity: 0.8, display: 'block', marginTop: '0.15rem', lineHeight: '1.4' }}><Icon name="info" /><strong>{t.form.subtitlesTipTitle}</strong> {t.form.subtitlesTipDesc} <a href="https://downsub.com/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--secondary)', textDecoration: 'underline', fontWeight: '500' }}>downsub.com</a> {t.form.andUploadOption}
               </span>
             )}
-          </div>
+          </div>}
 
           {/* Custom Search Range Section */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>
+          {!footballMode && <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>
             <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.analysisRange}</label>
             <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', cursor: 'pointer' }}>
@@ -3427,13 +3368,14 @@ Transcript:
                 {t.form.rangeFormatHint}
               </span>
             )}
-          </div>
+          </div>}
         </form>
       </section>
 
       {/* Detached & Highlighted Previous Analyses Section */}
       {history.length > 0 && (
         <section
+          id="library"
           className="history-highlight-panel"
           aria-label="Previously analyzed clips"
         >
@@ -3443,20 +3385,20 @@ Transcript:
               style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer', userSelect: 'none' }}
               onClick={() => setShowHistory(h => !h)}
             >
-              <span style={{ fontSize: '1.5rem', filter: 'drop-shadow(0 0 8px rgba(168,85,247,0.5))' }}>🎬</span>
+              <span style={{ fontSize: '1.5rem', filter: 'drop-shadow(0 0 8px rgba(168,85,247,0.5))' }}><Icon name="video" /></span>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                   <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
                     {t.form.previouslyAnalyzed}
                   </h3>
                   <span style={{
-                    background: 'rgba(168, 85, 247, 0.2)',
-                    color: '#c084fc',
+                    background: "rgba(32, 109, 230, 0.18)",
+                    color: "var(--primary)",
                     fontSize: '0.75rem',
                     fontWeight: 700,
                     padding: '0.15rem 0.65rem',
                     borderRadius: '9999px',
-                    border: '1px solid rgba(168, 85, 247, 0.45)'
+                    border: "1px solid rgba(32, 109, 230, 0.18)"
                   }}>
                     {history.length}
                   </span>
@@ -3471,9 +3413,7 @@ Transcript:
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
               {/* Search Bar */}
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                <span style={{ position: 'absolute', left: '0.75rem', fontSize: '0.85rem', color: 'var(--text-muted)', pointerEvents: 'none' }}>
-                  🔍
-                </span>
+                <span style={{ position: 'absolute', left: '0.75rem', fontSize: '0.85rem', color: 'var(--text-muted)', pointerEvents: 'none' }}><Icon name="search" /></span>
                 <input
                   type="text"
                   className="history-search-input"
@@ -3509,14 +3449,13 @@ Transcript:
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '0.45rem',
-                  background: 'rgba(239, 68, 68, 0.12)',
+                  background: "rgba(32, 109, 230, 0.12)",
                   padding: '0.25rem 0.55rem',
                   borderRadius: '8px',
-                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  border: "1px solid rgba(32, 109, 230, 0.18)",
                   animation: 'fadeIn 0.2s ease'
                 }}>
-                  <span style={{ fontSize: '0.74rem', color: '#fca5a5', fontWeight: 600 }}>
-                    ⚠️ {t.form.areYouSure}
+                  <span style={{ fontSize: '0.74rem', color: "#c53b3b", fontWeight: 600 }}><Icon name="warning" />{t.form.areYouSure}
                   </span>
                   <button
                     type="button"
@@ -3526,8 +3465,8 @@ Transcript:
                     }}
                     style={{
                       fontSize: '0.74rem',
-                      color: '#fff',
-                      background: '#ef4444',
+                      color: "var(--text-primary)",
+                      background: "#c53b3b",
                       border: 'none',
                       borderRadius: '6px',
                       padding: '0.25rem 0.55rem',
@@ -3536,7 +3475,7 @@ Transcript:
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '0.2rem',
-                      boxShadow: '0 2px 8px rgba(239, 68, 68, 0.4)'
+                      boxShadow: "none"
                     }}
                   >
                     ✓ {t.form.confirmClear}
@@ -3547,8 +3486,8 @@ Transcript:
                     style={{
                       fontSize: '0.74rem',
                       color: 'var(--text-secondary)',
-                      background: 'rgba(255, 255, 255, 0.08)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
+                      background: "rgba(35, 43, 57, 0.044)",
+                      border: "1px solid rgba(35, 43, 57, 0.083)",
                       borderRadius: '6px',
                       padding: '0.25rem 0.45rem',
                       cursor: 'pointer',
@@ -3564,9 +3503,9 @@ Transcript:
                   onClick={() => setConfirmClearAll(true)}
                   style={{
                     fontSize: '0.75rem',
-                    color: '#f87171',
-                    background: 'rgba(239, 68, 68, 0.1)',
-                    border: '1px solid rgba(239, 68, 68, 0.3)',
+                    color: "#c53b3b",
+                    background: "rgba(32, 109, 230, 0.1)",
+                    border: "1px solid rgba(32, 109, 230, 0.18)",
                     borderRadius: '8px',
                     padding: '0.45rem 0.75rem',
                     cursor: 'pointer',
@@ -3586,7 +3525,7 @@ Transcript:
                 type="button"
                 onClick={() => setShowHistory(h => !h)}
                 style={{
-                  background: 'rgba(255, 255, 255, 0.05)',
+                  background: "rgba(35, 43, 57, 0.028)",
                   border: '1px solid var(--border-color)',
                   color: 'var(--text-secondary)',
                   borderRadius: '8px',
@@ -3622,11 +3561,11 @@ Transcript:
                 <div style={{
                   padding: '2rem 1rem',
                   textAlign: 'center',
-                  background: 'rgba(255, 255, 255, 0.02)',
+                  background: "rgba(35, 43, 57, 0.011)",
                   borderRadius: '12px',
-                  border: '1px dashed rgba(255, 255, 255, 0.1)'
+                  border: "1px dashed rgba(35, 43, 57, 0.055)"
                 }}>
-                  <span style={{ fontSize: '1.75rem', display: 'block', marginBottom: '0.5rem' }}>🔍</span>
+                  <span style={{ fontSize: '1.75rem', display: 'block', marginBottom: '0.5rem' }}><Icon name="search" /></span>
                   <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
                     {t.form.noHistoryMatch}
                   </p>
@@ -3637,9 +3576,9 @@ Transcript:
                       style={{
                         marginTop: '0.75rem',
                         fontSize: '0.78rem',
-                        background: 'rgba(168, 85, 247, 0.15)',
-                        border: '1px solid rgba(168, 85, 247, 0.35)',
-                        color: '#c084fc',
+                        background: "rgba(32, 109, 230, 0.15)",
+                        border: "1px solid rgba(32, 109, 230, 0.18)",
+                        color: "var(--primary)",
                         borderRadius: '6px',
                         padding: '0.35rem 0.8rem',
                         cursor: 'pointer'
@@ -3670,14 +3609,14 @@ Transcript:
                             onError={(e) => {
                               (e.target as HTMLImageElement).src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="84" height="48" viewBox="0 0 84 48"><rect width="84" height="48" fill="%231e1e2d"/><polygon points="36,18 52,24 36,30" fill="%236366f1"/></svg>';
                             }}
-                            style={{ width: '84px', height: '48px', objectFit: 'cover', borderRadius: '7px', background: '#111', display: 'block' }}
+                            style={{ width: '84px', height: '48px', objectFit: 'cover', borderRadius: '7px', background: "var(--bg-surface)", display: 'block' }}
                           />
                           <span style={{
                             position: 'absolute',
                             bottom: '3px',
                             right: '3px',
                             background: 'rgba(0, 0, 0, 0.75)',
-                            color: '#fff',
+                            color: "var(--text-primary)",
                             fontSize: '0.65rem',
                             fontWeight: 700,
                             padding: '0.1rem 0.3rem',
@@ -3703,9 +3642,9 @@ Transcript:
                           <div style={{ display: 'flex', gap: '0.65rem', marginTop: '0.25rem', fontSize: '0.74rem', color: 'var(--text-muted)', flexWrap: 'wrap', alignItems: 'center' }}>
                             <span style={{ color: 'var(--secondary)', fontWeight: 600 }}>{t.form.clipsCountMeta(entry.clip_count)}</span>
                             <span>•</span>
-                            <span>⏱ {entry.duration_pref === 'auto' ? 'Auto' : entry.duration_pref}</span>
+                            <span><Icon name="clock" />{entry.duration_pref === 'auto' ? 'Auto' : entry.duration_pref}</span>
                             <span>•</span>
-                            <span>🕓 {formatRelativeTime(entry.analyzed_at)}</span>
+                            <span><Icon name="clock" />{formatRelativeTime(entry.analyzed_at)}</span>
                             <span>•</span>
                             {entry.source_type === 'gdrive' ? (
                               <a
@@ -3713,13 +3652,13 @@ Transcript:
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 onClick={(e) => e.stopPropagation()}
-                                style={{ color: '#10b981', textDecoration: 'none', opacity: 0.9, fontWeight: 600 }}
+                                style={{ color: "#18865b", textDecoration: 'none', opacity: 0.9, fontWeight: 600 }}
                               >
-                                🔗 Google Drive
+                                 Google Drive
                               </a>
                             ) : entry.source_type === 'upload' ? (
-                              <span style={{ color: '#3b82f6', opacity: 0.9, fontWeight: 600 }}>
-                                📁 Local Video
+                              <span style={{ color: "var(--primary)", opacity: 0.9, fontWeight: 600 }}>
+                                 Local Video
                               </span>
                             ) : (
                               <a
@@ -3729,21 +3668,21 @@ Transcript:
                                 onClick={(e) => e.stopPropagation()}
                                 style={{ color: 'var(--primary)', textDecoration: 'none', opacity: 0.85, fontWeight: 600 }}
                               >
-                                🔗 YouTube
+                                 YouTube
                               </a>
                             )}
                           </div>
 
                           {/* Matched clip/quote search preview */}
                           {matchedClip && (
-                            <div style={{ fontSize: '0.72rem', color: '#c084fc', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                              <span style={{ fontWeight: 600 }}>✨ {t.form.matchedClipLabel}:</span>
+                            <div style={{ fontSize: '0.72rem', color: "var(--primary)", marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <span style={{ fontWeight: 600 }}><Icon name="info" />{t.form.matchedClipLabel}:</span>
                               <span style={{ fontStyle: 'italic', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>"{matchedClip}"</span>
                             </div>
                           )}
                           {matchedQuote && (
-                            <div style={{ fontSize: '0.72rem', color: '#38bdf8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                              <span style={{ fontWeight: 600 }}>💬 {t.form.matchedQuoteLabel}:</span>
+                            <div style={{ fontSize: '0.72rem', color: "var(--primary)", marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <span style={{ fontWeight: 600 }}><Icon name="info" />{t.form.matchedQuoteLabel}:</span>
                               <span style={{ fontStyle: 'italic', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>"{matchedQuote}"</span>
                             </div>
                           )}
@@ -3755,9 +3694,9 @@ Transcript:
                             type="button"
                             onClick={(e) => { e.stopPropagation(); loadFromHistory(entry); }}
                             style={{
-                              background: 'rgba(168, 85, 247, 0.15)',
-                              border: '1px solid rgba(168, 85, 247, 0.4)',
-                              color: '#c084fc',
+                              background: "rgba(32, 109, 230, 0.15)",
+                              border: "1px solid rgba(32, 109, 230, 0.18)",
+                              color: "var(--primary)",
                               borderRadius: '6px',
                               padding: '0.35rem 0.75rem',
                               fontSize: '0.75rem',
@@ -3767,16 +3706,15 @@ Transcript:
                               alignItems: 'center',
                               gap: '0.3rem'
                             }}
-                          >
-                            ▶ {t.form.loadVideo}
+                          ><Icon name="play" />{t.form.loadVideo}
                           </button>
                           <button
                             type="button"
                             onClick={(e) => deleteHistoryEntry(entry, e)}
                             style={{
-                              background: 'rgba(239, 68, 68, 0.08)',
-                              border: '1px solid rgba(239, 68, 68, 0.25)',
-                              color: '#ef4444',
+                              background: "rgba(32, 109, 230, 0.08)",
+                              border: "1px solid rgba(32, 109, 230, 0.18)",
+                              color: "#c53b3b",
                               borderRadius: '6px',
                               padding: '0.35rem 0.55rem',
                               cursor: 'pointer',
@@ -3799,11 +3737,11 @@ Transcript:
 
       {/* Error state */}
       {error && (
-        <section className="glass-panel" style={{ borderColor: 'rgba(239, 68, 68, 0.3)', background: 'rgba(239, 68, 68, 0.05)' }}>
+        <section className="glass-panel" style={{ borderColor: "rgba(32, 109, 230, 0.18)", background: "rgba(32, 109, 230, 0.05)" }}>
           <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
-            <span style={{ fontSize: '1.5rem', color: '#ef4444', lineHeight: 1, marginTop: '2px' }}>⚠️</span>
+            <span style={{ fontSize: '1.5rem', color: "#c53b3b", lineHeight: 1, marginTop: '2px' }}><Icon name="warning" /></span>
             <div style={{ flex: 1 }}>
-              <h4 style={{ color: '#ef4444', margin: 0, fontSize: '1rem', fontWeight: 700 }}>{t.errors.analysisFailed}</h4>
+              <h4 style={{ color: "#c53b3b", margin: 0, fontSize: '1rem', fontWeight: 700 }}>{t.errors.analysisFailed}</h4>
               {/* Subtitle failure actions */}
               {(error.toLowerCase().includes("subtitle") || error.toLowerCase().includes("transcript")) ? (
                 <>
@@ -3813,10 +3751,10 @@ Transcript:
                     marginTop: '0.5rem',
                     lineHeight: '1.6',
                     whiteSpace: 'pre-wrap',
-                    background: 'rgba(0, 0, 0, 0.25)',
+                    background: "var(--bg-inset)",
                     padding: '0.75rem 1rem',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    border: "1px solid rgba(35, 43, 57, 0.044)",
                     fontFamily: 'monospace',
                     maxHeight: '260px',
                     overflowY: 'auto'
@@ -3839,7 +3777,7 @@ Transcript:
                         cursor: 'pointer'
                       }}
                     >
-                      <span className={loading ? "spinner-icon" : ""}>🔄</span>
+                      <span className={loading ? "spinner-icon" : ""}><Icon name="refresh" /></span>
                       {t.errors.tryAgain || "Try Again"}
                     </button>
                     <button
@@ -3850,8 +3788,8 @@ Transcript:
                         if (fileInput) fileInput.click();
                       }}
                       style={{
-                        background: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.15)',
+                        background: "rgba(35, 43, 57, 0.028)",
+                        border: "1px solid rgba(35, 43, 57, 0.083)",
                         color: 'var(--text-primary)',
                         borderRadius: '8px',
                         padding: '0.45rem 0.85rem',
@@ -3862,12 +3800,10 @@ Transcript:
                         alignItems: 'center',
                         gap: '0.35rem'
                       }}
-                    >
-                      📄 {t.form.uploadCustomSubtitles}
+                    ><Icon name="type" />{t.form.uploadCustomSubtitles}
                     </button>
                   </div>
-                  <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.85rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '8px', borderLeft: '3px solid #f59e0b', fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}>
-                    💡 <strong>Tip:</strong> {t.errors.noSubtitlesTip}
+                  <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.85rem', background: "rgba(35, 43, 57, 0.017)", borderRadius: '8px', borderLeft: "3px solid #916100", fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}><Icon name="info" /><strong>Tip:</strong> {t.errors.noSubtitlesTip}
                   </div>
                 </>
               ) : (
@@ -3887,9 +3823,9 @@ Transcript:
                           }
                         }}
                         style={{
-                          background: 'rgba(239, 68, 68, 0.15)',
-                          border: '1px solid rgba(239, 68, 68, 0.4)',
-                          color: '#fca5a5',
+                          background: "rgba(32, 109, 230, 0.15)",
+                          border: "1px solid rgba(32, 109, 230, 0.18)",
+                          color: "#c53b3b",
                           borderRadius: '8px',
                           padding: '0.4rem 0.85rem',
                           fontSize: '0.8rem',
@@ -3900,8 +3836,7 @@ Transcript:
                           gap: '0.35rem',
                           transition: 'all 0.2s ease'
                         }}
-                      >
-                        🔑 {t.errors.changeApiKeyAction}
+                      ><Icon name="key" />{t.errors.changeApiKeyAction}
                       </button>
                       <a
                         href="https://aistudio.google.com/app/apikey"
@@ -3951,7 +3886,7 @@ Transcript:
             </div>
 
             {/* Master Progress Bar */}
-            <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: 'rgba(255, 255, 255, 0.02)', borderRadius: '10px', border: '1px solid rgba(255, 255, 255, 0.05)' }}>
+            <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: "rgba(35, 43, 57, 0.011)", borderRadius: '10px', border: "1px solid rgba(35, 43, 57, 0.028)" }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
                 <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                   {t.loading.pipelineCompletion}
@@ -3960,11 +3895,11 @@ Transcript:
                   {overallProgress}%
                 </span>
               </div>
-              <div style={{ height: '7px', background: 'rgba(255, 255, 255, 0.05)', borderRadius: '4px', overflow: 'hidden' }}>
+              <div style={{ height: '7px', background: "rgba(35, 43, 57, 0.028)", borderRadius: '4px', overflow: 'hidden' }}>
                 <div
                   style={{
                     height: '100%',
-                    background: 'linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%)',
+                    background: "var(--bg-surface-hover)",
                     width: `${overallProgress}%`,
                     transition: 'width 0.4s ease'
                   }}
@@ -4041,15 +3976,15 @@ Transcript:
                         alignItems: 'center',
                         gap: '0.4rem',
                         padding: '0.2rem 0.6rem',
-                        background: 'rgba(59, 130, 246, 0.12)',
-                        border: '1px solid rgba(59, 130, 246, 0.25)',
+                        background: "rgba(32, 109, 230, 0.12)",
+                        border: "1px solid rgba(32, 109, 230, 0.18)",
                         borderRadius: '6px',
                         fontSize: '0.75rem',
-                        color: '#60a5fa',
+                        color: "var(--primary)",
                         fontWeight: 600,
                         width: 'fit-content'
                       }}>
-                        <span className="spinner-icon" style={{ fontSize: '0.75rem' }}>🔄</span>
+                        <span className="spinner-icon" style={{ fontSize: '0.75rem' }}><Icon name="refresh" /></span>
                         <span>{aiStage || t.loading.step3Label}</span>
                       </div>
                       <span className="step-subtext" style={{ color: 'var(--text-secondary)', lineHeight: 1.4 }}>
@@ -4081,7 +4016,7 @@ Transcript:
                     <div className="ai-activity-card">
                       <div className="ai-activity-topbar">
                         <div className="ai-engine-badge">
-                          <span style={{ fontSize: '0.85rem' }}>⚡</span>
+                          <span style={{ fontSize: '0.85rem' }}><Icon name="info" /></span>
                           <span>{t.loading.aiEngineBadge}</span>
                           {activeProcessingModel && (
                             <span style={{ opacity: 0.85, fontWeight: 500 }}>({activeProcessingModel})</span>
@@ -4094,7 +4029,7 @@ Transcript:
 
                       <div>
                         <div className="ai-stage-title">
-                          <span style={{ animation: 'spin 2.5s linear infinite', display: 'inline-block' }}>🧠</span>
+                          <span style={{ animation: 'spin 2.5s linear infinite', display: 'inline-block' }}><Icon name="info" /></span>
                           <span>{aiStage || t.loading.synthesizingHighlights}</span>
                         </div>
                       </div>
@@ -4125,14 +4060,14 @@ Transcript:
             </div>
 
             <div style={{ marginTop: '1.75rem', textAlign: 'center', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-              <span className="pulsing-text">⚙️ {loadingDetails}</span>
+              <span className="pulsing-text"><Icon name="settings" />{loadingDetails}</span>
             </div>
           </div>
         </section>
       )}
 
       {/* Dashboard Section - Video Player, Timeline, and Clip list */}
-      {result && (
+      {result && result.analysis_mode !== 'football' && (
         <main className="dashboard-grid">
           {/* Left panel: Player + Heatmap */}
           <div className="sticky-player-panel" ref={leftPanelRef}>
@@ -4156,7 +4091,7 @@ Transcript:
                       height: '100%',
                       borderRadius: '8px',
                       objectFit: 'contain',
-                      background: '#000',
+                      background: "var(--bg-surface)",
                       zIndex: 2
                     }}
                     onTimeUpdate={(e) => {
@@ -4203,8 +4138,8 @@ Transcript:
                     padding: '0.5rem 1rem',
                     borderRadius: '8px',
                     cursor: 'pointer',
-                    background: 'rgba(255, 255, 255, 0.03)',
-                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    background: "rgba(35, 43, 57, 0.017)",
+                    border: "1px solid rgba(35, 43, 57, 0.044)",
                     color: 'var(--text-primary)'
                   }}
                 >
@@ -4227,17 +4162,15 @@ Transcript:
                     padding: '0.5rem 1rem',
                     borderRadius: '8px',
                     cursor: isDownloadingRaw ? 'not-allowed' : 'pointer',
-                    background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.25) 0%, rgba(37, 99, 235, 0.45) 100%)',
-                    border: '1px solid rgba(59, 130, 246, 0.5)',
-                    color: '#ffffff',
+                    background: "var(--bg-surface-hover)",
+                    border: "1px solid rgba(32, 109, 230, 0.18)",
+                    color: "var(--text-primary)",
                     fontWeight: 600
                   }}
                 >
                   {isDownloadingRaw ? (
                     <>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon" style={{ animation: 'spin 1s linear infinite' }}>
-                        <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                      </svg>
+                      <Icon name="loader" className="spinner-icon" />
                       {t.results.downloadingRawVideo}
                     </>
                   ) : (
@@ -4252,12 +4185,10 @@ Transcript:
                   <div className="progress-card-header">
                     <span className="progress-card-title">
                       {rawDownloadProgress.status === 'ready' ? (
-                        <span style={{ color: '#4ade80' }}>✅ {t.rawDownload.readyBadge}</span>
+                        <span style={{ color: "#18865b" }}><Icon name="check" />{t.rawDownload.readyBadge}</span>
                       ) : (
                         <>
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon">
-                            <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                          </svg>
+                          <Icon name="loader" className="spinner-icon" />
                           <span>{t.rawDownload.downloadingTitle(rawDownloadProgress.percent.toFixed(1))}</span>
                         </>
                       )}
@@ -4271,7 +4202,7 @@ Transcript:
                       className="progress-fill-bar"
                       style={{
                         width: `${Math.min(100, Math.max(0, rawDownloadProgress.percent))}%`,
-                        background: rawDownloadProgress.status === 'ready' ? 'linear-gradient(90deg, #22c55e 0%, #4ade80 100%)' : undefined
+                        background: rawDownloadProgress.status === 'ready' ? "var(--bg-surface-hover)" : undefined
                       }}
                     />
                   </div>
@@ -4347,8 +4278,8 @@ Transcript:
                         alignItems: 'center',
                         gap: '0.25rem',
                         borderRadius: '6px',
-                        background: copyTimestampMenuTarget === 'overview' ? 'rgba(255, 94, 58, 0.15)' : 'rgba(255, 255, 255, 0.05)',
-                        border: `1px solid ${copyTimestampMenuTarget === 'overview' ? 'rgba(255, 94, 58, 0.5)' : 'var(--border-color)'}`,
+                        background: copyTimestampMenuTarget === 'overview' ? "rgba(32, 109, 230, 0.15)" : "rgba(35, 43, 57, 0.028)",
+                        border: `1px solid ${copyTimestampMenuTarget === 'overview' ? "rgba(32, 109, 230, 0.18)" : 'var(--border-color)'}`,
                         color: copyTimestampMenuTarget === 'overview' ? 'var(--secondary)' : 'var(--text-secondary)',
                         cursor: 'pointer',
                         fontWeight: 600,
@@ -4389,8 +4320,8 @@ Transcript:
                           padding: '0.5rem',
                           borderRadius: '6px',
                           background: isSelected
-                            ? 'rgba(255, 94, 58, 0.1)'
-                            : 'rgba(255, 255, 255, 0.02)',
+                            ? "rgba(32, 109, 230, 0.1)"
+                            : "rgba(35, 43, 57, 0.011)",
                           border: isSelected
                             ? '1px solid var(--secondary)'
                             : '1px solid transparent',
@@ -4432,14 +4363,13 @@ Transcript:
                             fontWeight: 700,
                             color: clip.virality_score >= 90 ? 'var(--secondary)' : 'var(--primary)',
                             background: clip.virality_score >= 90
-                              ? 'rgba(255, 94, 58, 0.12)'
-                              : 'rgba(168, 85, 247, 0.12)',
-                            border: `1px solid ${clip.virality_score >= 90 ? 'rgba(255,94,58,0.35)' : 'rgba(168,85,247,0.35)'}`,
+                              ? "rgba(32, 109, 230, 0.12)"
+                              : "rgba(32, 109, 230, 0.12)",
+                            border: `1px solid ${clip.virality_score >= 90 ? "rgba(32, 109, 230, 0.18)" : "rgba(32, 109, 230, 0.18)"}`,
                             borderRadius: '4px',
                             padding: '0.05rem 0.35rem',
                             whiteSpace: 'nowrap'
-                          }}>
-                            🔥 {clip.virality_score}%
+                          }}><Icon name="info" />{clip.virality_score}%
                           </span>
                           <span
                             onClick={(e) => handleCopyTimestamp(clip, e)}
@@ -4462,8 +4392,7 @@ Transcript:
                               e.currentTarget.style.color = 'var(--text-muted)';
                               e.currentTarget.style.background = 'transparent';
                             }}
-                          >
-                            ⏱️ {formatSeconds(clip.start_time)} – {formatSeconds(clip.end_time)}
+                          ><Icon name="clock" />{formatSeconds(clip.start_time)} – {formatSeconds(clip.end_time)}
                           </span>
                         </div>
                       </div>
@@ -4490,28 +4419,28 @@ Transcript:
                 gap: '1rem',
                 padding: '0.6rem 1rem',
                 borderRadius: '10px',
-                background: 'rgba(255, 255, 255, 0.02)',
+                background: "rgba(35, 43, 57, 0.011)",
                 border: '1px solid var(--border-color)',
                 fontSize: '0.8rem',
                 color: 'var(--text-secondary)',
                 flexWrap: 'wrap'
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <span style={{ fontSize: '1rem' }}>🤖</span>
+                  <span style={{ fontSize: '1rem' }}><Icon name="info" /></span>
                   <span>{t.results.aiModelBadge}</span>
                   <strong style={{ color: 'var(--primary)', fontWeight: 600 }}>
-                    {result.model || selectedModel}
+                    {result.model || effectiveModel}
                   </strong>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <span style={{ fontSize: '1rem' }}>🎬</span>
+                  <span style={{ fontSize: '1rem' }}><Icon name="video" /></span>
                   <span>{t.results.generatedClipsBadge}</span>
                   <strong style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                     {result.clips.length}
                   </strong>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <span style={{ fontSize: '1rem' }}>🔖</span>
+                  <span style={{ fontSize: '1rem' }}><Icon name="bookmark" /></span>
                   <span>{t.results.markedClipsBadge}</span>
                   <strong style={{ color: 'var(--secondary)', fontWeight: 600 }}>
                     {result.clips.filter(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]).length}
@@ -4566,9 +4495,9 @@ Transcript:
                       onClick={() => toggleAllMarkedClips()}
                       title={result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? t.results.unmarkAllClips : t.results.markAllClips}
                       style={{
-                        background: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? 'rgba(239, 68, 68, 0.12)' : 'rgba(168, 85, 247, 0.12)',
-                        border: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid rgba(168, 85, 247, 0.35)',
-                        color: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? '#f87171' : 'var(--primary)',
+                        background: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? "rgba(32, 109, 230, 0.12)" : "rgba(32, 109, 230, 0.12)",
+                        border: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(32, 109, 230, 0.18)",
+                        color: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? "#c53b3b" : 'var(--primary)',
                         borderRadius: '5px',
                         padding: '0.2rem 0.55rem',
                         fontSize: '0.74rem',
@@ -4684,7 +4613,7 @@ Transcript:
                                 handleCopyText(clip.title, 'Title');
                               }}
                               style={{
-                                background: 'rgba(255, 255, 255, 0.05)',
+                                background: "rgba(35, 43, 57, 0.028)",
                                 border: '1px solid var(--border-color)',
                                 cursor: 'pointer',
                                 padding: '2px 6px',
@@ -4707,8 +4636,7 @@ Transcript:
                                 e.currentTarget.style.borderColor = 'var(--border-color)';
                               }}
                               title={t.results.copyTitleTooltip}
-                            >
-                              📋 {t.results.copyMini}
+                            ><Icon name="copy" />{t.results.copyMini}
                             </button>
                           </div>
                           <div className="score-meta" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -4716,10 +4644,10 @@ Transcript:
                               className="timestamp-pill"
                               onClick={(e) => handleCopyTimestamp(clip, e)}
                               title={t.results.copyTimestampTooltip}
-                            >
-                              ⏱️ {formatSeconds(clip.start_time)} - {formatSeconds(clip.end_time)}
+                            ><Icon name="clock" />{formatSeconds(clip.start_time)} - {formatSeconds(clip.end_time)}
                             </span>
                             <span>{t.results.durationLabel(formatSeconds(clip.end_time - clip.start_time))}</span>
+                            {clip.goal_time !== undefined && <span><Icon name="video" />{formatSeconds(clip.goal_time)} · {clip.replay_included ? (language === 'id' ? 'Replay disertakan' : 'Replay included') : (language === 'id' ? 'Tanpa replay' : 'No replay')}</span>}
                             {clip.hook_time !== undefined && (
                               <span 
                                 onClick={(e) => {
@@ -4749,8 +4677,8 @@ Transcript:
                         </div>
                         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.35rem' }}>
                           <div className={`score-badge ${clip.virality_score >= 90 ? 'score-high' : 'score-medium'}`}>
-                            <span>🔥</span>
-                            <span>{t.results.viralityBadge(clip.virality_score)}</span>
+                            <span><Icon name="info" /></span>
+                            <span>{result.analysis_mode === 'football' ? `${language === 'id' ? 'Keyakinan gol' : 'Goal confidence'}: ${clip.virality_score}%` : t.results.viralityBadge(clip.virality_score)}</span>
                           </div>
                           {!!markedClips[`${clip.start_time}_${clip.end_time}`] && (
                             <div style={{
@@ -4760,7 +4688,7 @@ Transcript:
                               fontSize: '0.65rem',
                               fontWeight: 'bold',
                               color: 'var(--secondary)',
-                              background: 'rgba(255, 94, 58, 0.12)',
+                              background: "rgba(32, 109, 230, 0.12)",
                               padding: '0.15rem 0.4rem',
                               borderRadius: '4px',
                               border: '1px solid var(--secondary)'
@@ -4770,6 +4698,8 @@ Transcript:
                           )}
                         </div>
                       </div>
+
+                          {clip.detection_evidence && <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>{clip.detection_evidence}</p>}
 
                       {/* Key spoken quotes */}
                       {clip.key_quotes && clip.key_quotes.length > 0 && (
@@ -4797,9 +4727,7 @@ Transcript:
                                   handleCopyText(clip.title_suggestion!, 'Title');
                                 }}
                                 title={t.results.copyTitleTooltip}
-                              >
-                                📋
-                              </button>
+                              ><Icon name="copy" /></button>
                             </div>
                           )}
                           {clip.caption_suggestion && (
@@ -4830,16 +4758,14 @@ Transcript:
                                   handleCopyText(captionText, 'Caption');
                                 }}
                                 title={t.results.copyCaptionTooltip}
-                              >
-                                📋
-                              </button>
+                              ><Icon name="copy" /></button>
                             </div>
                           )}
                         </div>
                       )}
 
                       {/* Row 1: Primary Actions (Preview Clip on Left, Download Clip on Right) */}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.6rem', borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '0.75rem', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.6rem', borderTop: "1px solid rgba(35, 43, 57, 0.017)", paddingTop: '0.75rem', gap: '0.5rem' }}>
                         <button
                           type="button"
                           className="glowing-btn"
@@ -4875,13 +4801,13 @@ Transcript:
                                 cursor: isDl ? 'not-allowed' : 'pointer',
                                 background: isReady
                                   ? 'rgba(34, 197, 94, 0.15)'
-                                  : 'rgba(59, 130, 246, 0.12)',
+                                  : "rgba(32, 109, 230, 0.12)",
                                 border: isReady
                                   ? '1px solid rgba(34, 197, 94, 0.4)'
-                                  : '1px solid rgba(59, 130, 246, 0.35)',
+                                  : "1px solid rgba(32, 109, 230, 0.18)",
                                 color: isReady
-                                  ? '#4ade80'
-                                  : '#60a5fa',
+                                  ? "#18865b"
+                                  : "var(--primary)",
                                 fontWeight: 600,
                                 transition: 'var(--transition-smooth)'
                               }}
@@ -4893,18 +4819,16 @@ Transcript:
                             >
                               {isDl ? (
                                 <>
-                                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon" style={{ animation: 'spin 1s linear infinite' }}>
-                                    <circle cx="12" cy="12" r="10" strokeDasharray="32" strokeDashoffset="8"></circle>
-                                  </svg>
+                                  <Icon name="loader" className="spinner-icon" />
                                   <span>{t.results.downloadingRawClip}</span>
                                 </>
                               ) : isReady ? (
                                 <>
-                                  <span>✅ {t.results.downloadedRawClip}</span>
+                                  <span><Icon name="check" />{t.results.downloadedRawClip}</span>
                                 </>
                               ) : (
                                 <>
-                                  <span>✂️ {t.results.downloadRawClip}</span>
+                                  <span><Icon name="scissors" />{t.results.downloadRawClip}</span>
                                 </>
                               )}
                             </button>
@@ -4978,11 +4902,23 @@ Transcript:
           color: var(--primary) !important;
         }
       `}</style>
+      {result?.analysis_mode === 'football' && <section className="glass-panel football-results-summary">
+        <div className="panel-heading"><div><h2>{language === 'id' ? 'Hasil Highlight' : 'Highlight Results'}</h2>
+          <p>{language === 'id' ? `${result.clips.length} gol · ${result.football_versions || 1} video hasil · Maksimal 3:00 per video` : `${result.clips.length} goals · ${result.football_versions || 1} output video(s) · Maximum 3:00 each`}</p></div><span className="quiet-badge">{result.model}</span></div>
+        {result.clips.length === 0 ? <p>{language === 'id' ? 'Belum ada gol yang dapat dikonfirmasi.' : 'No confirmed goals found.'}</p> : <>
+          <p>{language === 'id' ? 'Preview di editor memutar seluruh rangkaian gol sebagai satu video. Serangan, selebrasi, dan replay diringkas jika diperlukan agar hasil tidak melebihi 3 menit.' : 'The editor previews every goal as one video. Buildup, celebrations, and replays are shortened when necessary to keep the result within three minutes.'}</p>
+          <details><summary>{language === 'id' ? 'Lihat daftar gol' : 'View goal list'}</summary><ol>{result.clips.map((clip, index) => <li key={index}>{clip.title}</li>)}</ol></details>
+          {!result.football_highlights?.length && <p role="status">{footballPlanError || (language === 'id' ? 'Menyiapkan preview gabungan…' : 'Preparing combined preview…')}</p>}
+        </>}
+      </section>}
       {/* Embedded Clip Studio Section with side inline batch progress */}
-      {result && (
+      {result && result.clips.length > 0 && (result.analysis_mode !== 'football' || !!result.football_highlights?.length) && (
         <ClipStudioSection
+          key={`${result.video_id}_${result.analysis_mode}_${result.football_versions}`}
           videoUrl={result.video_url || url}
           videoId={result.video_id}
+          footballHighlights={result.football_highlights}
+          footballVersions={result.analysis_mode === 'football' ? (result.football_versions || 1) : undefined}
           allClips={result.clips}
           markedClips={markedClipsList}
           activeClip={activeClip}
@@ -4999,7 +4935,6 @@ Transcript:
             setBatchProgress(null);
           }}
           onRetryClip={handleRetryBatchClip}
-          allowAppUpdates={allowAppUpdates}
           onOpenCookiesModal={() => setIsCookiesModalOpen(true)}
         />
       )}
@@ -5026,12 +4961,6 @@ Transcript:
         onCookieStatusChange={setHasCookies}
       />
 
-      {/* App Update & Restart Modal */}
-      <AppUpdateModal
-        isOpen={isUpdateModalOpen}
-        onClose={() => setIsUpdateModalOpen(false)}
-      />
-
       {/* Clip Trimmer & Context Editor Modal */}
       <ClipTrimmerModal
         isOpen={Boolean(trimmerClip)}
@@ -5049,60 +4978,6 @@ Transcript:
         }}
       />
 
-      {/* Global Fancy Clear Temp Confirmation Modal */}
-      {showGlobalClearModal && (
-        <div className="custom-confirm-modal-overlay">
-          <div className="custom-confirm-modal-card">
-            <div className="confirm-modal-icon-wrap">
-              🧹
-            </div>
-            <h3 className="confirm-modal-title">{t.studio.confirmModalTitle}</h3>
-            <p className="confirm-modal-desc" style={{ marginBottom: '1rem' }}>
-              {t.studio.confirmModalDesc}
-            </p>
-            <div style={{
-              width: '100%',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '0.5rem',
-              margin: '0 0 1.5rem 0',
-              padding: '0.85rem 1rem',
-              borderRadius: '10px',
-              background: 'rgba(255, 255, 255, 0.04)',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
-              textAlign: 'left',
-              fontSize: '0.78rem'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#4ade80' }}>
-                <span>✓</span>
-                <strong>{t.studio.confirmModalNotice}</strong>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#38bdf8' }}>
-                <span>🛡️</span>
-                <strong>{t.header.confirmModalCookieNotice}</strong>
-              </div>
-            </div>
-            <div className="confirm-modal-actions">
-              <button
-                type="button"
-                className="btn-confirm-cancel"
-                onClick={() => setShowGlobalClearModal(false)}
-                disabled={isClearingGlobalTemp}
-              >
-                {t.studio.cancelBtn}
-              </button>
-              <button
-                type="button"
-                className="btn-confirm-purge"
-                onClick={executeGlobalClearTemp}
-                disabled={isClearingGlobalTemp}
-              >
-                {isClearingGlobalTemp ? t.studio.purgingBtn : t.studio.purgeBtn}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

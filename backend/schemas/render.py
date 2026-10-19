@@ -1,7 +1,8 @@
-from typing import List, Optional, Dict, Any
+from typing import List, Literal, Optional, Dict, Any
 from pydantic import BaseModel
 
 class RenderSettingsModel(BaseModel):
+    football_versions: Optional[Literal[1, 2]] = None
     aspect_ratio: str = "9:16"
     background_style: str = "black"
     enable_face_tracking: bool = True

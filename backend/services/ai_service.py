@@ -7,14 +7,7 @@ from google import genai
 
 from backend.config import logger
 
-KNOWN_FLASH_MODELS = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
-    'gemini-1.5-flash',
-    'gemini-1.5-flash-8b',
-]
+KNOWN_FLASH_MODELS = ['gemini-3.8-flash']
 
 
 def parse_gemini_model_sort_key(name: str):
@@ -62,24 +55,17 @@ def get_flash_models_for_key(client: genai.Client) -> List[str]:
     except Exception as e:
         logger.warning(f"Could not dynamically list models: {e}")
 
-    # Combine discovered with known flash models, preserving uniqueness
-    combined_pool = list(dict.fromkeys(discovered + KNOWN_FLASH_MODELS))
-    # Sort descending so newest versions (e.g. 2.5, 2.0, 1.5) are prioritized
+    # Prefer provider-discovered models; use the current default only if discovery fails.
+    combined_pool = list(dict.fromkeys(discovered or KNOWN_FLASH_MODELS))
+    # Prefer newer general-purpose models.
     ordered = sorted(combined_pool, key=parse_gemini_model_sort_key, reverse=True)
-    # Cap to top 4 distinct models to prevent excessive fallback cycles
+    # Bound fallback attempts.
     return ordered[:4]
 
 
 def list_available_gemini_models(api_key: str = "") -> List[str]:
     """Fetches list of available Gemini models using the user's API key, prioritizing Flash models (newest first)."""
-    default_models = [
-        'gemini-2.5-flash',
-        'gemini-2.5-flash-lite',
-        'gemini-2.0-flash',
-        'gemini-2.0-flash-lite',
-        'gemini-1.5-flash',
-        'gemini-2.5-pro'
-    ]
+    default_models = list(KNOWN_FLASH_MODELS)
     key_to_use = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key_to_use or key_to_use.lower() == "mock":
         return default_models
@@ -117,7 +103,7 @@ def list_available_gemini_models(api_key: str = "") -> List[str]:
         
         # Sort flash models by version descending (e.g. 3.7, 3.6, 3.5, 2.5, 2.0, 1.5)
         ordered_flash = sorted(
-            list(dict.fromkeys(flash_models + KNOWN_FLASH_MODELS)),
+            list(dict.fromkeys(flash_models)),
             key=parse_gemini_model_sort_key,
             reverse=True
         )

@@ -2,6 +2,23 @@
 
 > **AI Powered Auto Clipper — Turn long YouTube, Google Drive, and uploaded videos into viral TikToks, Shorts, and Reels with animated subtitles, face centering, and music in minutes.**
 
+## ClipLoop: using a ChatGPT plan
+
+Gemini remains available. To use an eligible ChatGPT account instead:
+
+1. Install the backend dependencies (`pip install -r backend/requirements.txt`) and restart with `npm run dev`.
+2. Open ClipLoop on the same computer at `http://localhost:5173`. Under **Penyedia AI / AI provider**, choose **ChatGPT**.
+3. Click **Continue with ChatGPT**, sign in on OpenAI's website, and authorize plan usage. Return to ClipLoop after the success message.
+4. Select a model from the account's available catalog, then analyze normally. Saved accounts can be switched or disconnected in the same panel.
+
+This uses the official [Sign in with ChatGPT flow for local/open-source clients](https://developers.openai.com/siwc/token-sharing-open-source/sign-in), without an API key or client secret. Availability and model access depend on the account and OpenAI's preview eligibility. Usage shares the account's ChatGPT plan limits; manage it in [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage). ClipLoop does not silently switch providers when a plan limit is reached.
+
+Regular analysis uses the existing timestamped transcript pipeline. Football analysis downloads the YouTube video, transcribes commentary locally with Whisper, scans timestamped images across the selected video range, then verifies goal candidates and replay boundaries. This flow can take longer than Gemini's direct video analysis. It requires FFmpeg, Whisper and a model that accepts image inputs; SIWC currently [does not accept native audio/video or transcription API calls](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations). Goal detection accuracy still depends on source footage and model output. Each football output retains the existing **180-second maximum**.
+
+OAuth uses a short-lived callback listener on `127.0.0.1` with an available port. Run the browser and backend on the same computer. Connection and ChatGPT analysis endpoints accept only local requests. Sessions are stored atomically with owner-only permissions in `.cliploop/auth/`, outside automatic media cleanup and excluded from Git. Tokens stay in the backend, not browser storage. Disconnect clears local tokens and attempts to revoke the renewable session at OpenAI; if remote revocation cannot be confirmed, the UI directs you to ChatGPT settings. Keep `.cliploop/` private and exclude it from shared backups.
+
+Implementation tests mock OpenAI responses; a real account login and inference are still needed to validate account eligibility and output quality.
+
 ---
 
 ## ⚡ Quick Start & Setup
@@ -175,3 +192,38 @@ Cheat Clip PRO uses Google's AI to find the best viral moments for free:
 ## 📄 License
 
 Distributed under the **MIT License**. Free for personal and commercial use!
+
+## Football highlight mode
+
+Choose **Football / Sepak Bola** in **Clip Mode**, paste a public YouTube URL,
+enter a real Gemini API key, and run analysis. Regular mode remains the default.
+Football mode sends the video itself to Gemini, using two visual/audio passes
+(2 FPS discovery, 4 FPS verification). It does not require YouTube subtitles.
+Choose one or two output edit versions, independently of the number of goals.
+Each output combines ALL detected goals chronologically. Full keeps attacking
+buildup, the goal, celebration, and contiguous replays. Compact retains every
+goal and replay, with shorter buildup and cuts across long celebration gaps.
+Each output has a strict maximum duration of three minutes. If necessary,
+buildup, celebrations, and replays are shortened to include every detected goal.
+The single editor player previews the selected output's segments in order with
+a combined timeline. Individual goals appear only in an expandable text list.
+Export produces one or two complete videos, not a separate file per goal. Missing footage cannot
+be recovered from the source.
+Results show goal timestamps, replay availability, and model confidence.
+Football cache entries are separate from Regular entries and can be reopened
+from History. An empty result means no sufficiently confident goal was found;
+video/API failures do not fall back to transcript-only clip generation.
+
+Use a model supporting Gemini YouTube video input. The video must be accessible
+to Gemini directly (browser cookies do not grant Gemini access to private videos).
+Two passes use more API quota and time than transcript analysis. Timestamps and
+goal detections are model estimates; review the preview before rendering.
+Replay inclusion currently covers continuous footage, not separately stitched
+replays appearing after unrelated passages. Rendered captions, if enabled in
+Clip Studio, use the existing rendering/transcription flow.
+
+Backend regression checks:
+
+```bash
+venv/bin/python -m unittest discover -s backend/tests -v
+```

@@ -22,6 +22,7 @@ from backend.schemas.render import (
     RenderSettingsModel,
     RetryBatchRequest,
 )
+from backend.services.football_edits import football_edit_plans
 from backend.services.render_service import (
     BATCH_REQUESTS,
     RENDER_BATCHES,
@@ -44,7 +45,25 @@ async def start_batch_render(request: RenderBatchRequest, background_tasks: Back
     sfx = (request.settings.title_suffix or "") if request.settings else ""
 
     clips_status = []
-    if is_merged:
+    if request.settings.football_versions:
+        try:
+            plans = football_edit_plans(request.clips, request.settings.football_versions)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        is_merged = True
+        request.settings.render_mode = 'merged'
+        for idx, (name, segments) in enumerate(plans):
+            title = f'{request.settings.compilation_title or "Semua Gol"} - {name}'
+            clips_status.append({
+                'clip_index': idx, 'title': f'{pfx}{title}{sfx}', 'base_title': title,
+                'status': 'pending', 'progress_percent': 0, 'is_merged': True,
+                'segments_count': len(segments),
+            })
+        RENDER_BATCHES[batch_id] = {
+            'batch_id': batch_id, 'total_clips': len(plans), 'current_clip_index': 0,
+            'overall_status': 'running', 'clips': clips_status, 'zip_url': None, 'is_merged': True,
+        }
+    elif is_merged:
         raw_comp_title = (request.settings.compilation_title or "").strip()
         if not raw_comp_title:
             first_clip = request.clips[0]
@@ -94,7 +113,7 @@ async def start_batch_render(request: RenderBatchRequest, background_tasks: Back
     BATCH_REQUESTS[batch_id] = request
 
     background_tasks.add_task(process_batch_rendering, batch_id, request)
-    return {"batch_id": batch_id, "total_clips": 1 if is_merged else len(request.clips), "is_merged": is_merged}
+    return {"batch_id": batch_id, "total_clips": len(clips_status), "clips": clips_status, "is_merged": is_merged}
 
 
 @router.post("/api/render-batch/{batch_id}/retry")

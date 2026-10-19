@@ -46,6 +46,7 @@ from backend.services.render_service import (
     RENDER_BATCHES,
 )
 from backend.services.system_service import auto_cleanup_expired_files
+from backend.routers.chatgpt import router as chatgpt_router
 
 
 async def background_storage_cleanup_worker():
@@ -132,6 +133,7 @@ app.include_router(media_router)
 app.include_router(cookies_router)
 app.include_router(downloads_router)
 app.include_router(system_router)
+app.include_router(chatgpt_router)
 
 # Mount built frontend in production container if dist/ exists
 from pathlib import Path

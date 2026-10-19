@@ -1,3 +1,4 @@
+import { Icon } from './Icon';
 import React, { useState } from 'react';
 import { useLanguage } from '../locales';
 
@@ -53,9 +54,9 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
         style={{
           maxWidth: '520px',
           padding: '2rem 2.2rem',
-          background: 'linear-gradient(155deg, #181d28 0%, #0d121c 100%)',
+          background: "var(--bg-surface-hover)",
           border: '1px solid rgba(245, 158, 11, 0.35)',
-          boxShadow: '0 25px 70px rgba(0, 0, 0, 0.85), 0 0 45px rgba(245, 158, 11, 0.18)',
+          boxShadow: "none",
         }}
       >
         {/* Warning Icon Badge */}
@@ -64,18 +65,16 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
             width: '64px',
             height: '64px',
             borderRadius: '50%',
-            background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(217, 119, 6, 0.1) 100%)',
+            background: "var(--bg-surface-hover)",
             border: '1px solid rgba(245, 158, 11, 0.5)',
-            boxShadow: '0 0 25px rgba(245, 158, 11, 0.3)',
+            boxShadow: "none",
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             fontSize: '2rem',
             marginBottom: '1.1rem',
           }}
-        >
-          🍪
-        </div>
+        ><Icon name="key" /></div>
 
         {/* Modal Title */}
         <h3
@@ -83,14 +82,14 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
           style={{
             fontSize: '1.25rem',
             fontWeight: 800,
-            color: '#ffffff',
+            color: "var(--text-primary)",
             marginBottom: '0.65rem',
             display: 'flex',
             alignItems: 'center',
             gap: '0.45rem',
           }}
         >
-          <span style={{ color: '#f59e0b' }}>⚠️</span> {t.cookieWarning.modalTitle}
+          <span style={{ color: "#916100" }}><Icon name="warning" /></span> {t.cookieWarning.modalTitle}
         </h3>
 
         {/* Description */}
@@ -98,7 +97,7 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
           className="confirm-modal-desc"
           style={{
             fontSize: '0.86rem',
-            color: 'var(--text-secondary, #94a3b8)',
+            color: "var(--text-secondary, var(--text-primary))",
             lineHeight: 1.55,
             marginBottom: '1.25rem',
             textAlign: 'center',
@@ -119,34 +118,34 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
             marginBottom: '1.35rem',
             padding: '0.9rem 1.1rem',
             borderRadius: '12px',
-            background: 'rgba(0, 0, 0, 0.35)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
+            background: "var(--bg-inset)",
+            border: "1px solid rgba(35, 43, 57, 0.044)",
             textAlign: 'left',
           }}
         >
           {/* Without Cookies */}
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.65rem' }}>
-            <span style={{ fontSize: '1rem', flexShrink: 0, marginTop: '2px' }}>❌</span>
+            <span style={{ fontSize: '1rem', flexShrink: 0, marginTop: '2px' }}><Icon name="warning" /></span>
             <div>
-              <strong style={{ fontSize: '0.8rem', color: '#f87171', display: 'block' }}>
+              <strong style={{ fontSize: '0.8rem', color: "#c53b3b", display: 'block' }}>
                 {t.cookieWarning.withoutCookiesTitle}
               </strong>
-              <span style={{ fontSize: '0.74rem', color: '#cbd5e1' }}>
+              <span style={{ fontSize: '0.74rem', color: "var(--text-primary)" }}>
                 {t.cookieWarning.withoutCookiesDesc}
               </span>
             </div>
           </div>
 
-          <div style={{ height: '1px', background: 'rgba(255, 255, 255, 0.06)', margin: '0.15rem 0' }} />
+          <div style={{ height: '1px', background: "rgba(35, 43, 57, 0.033)", margin: '0.15rem 0' }} />
 
           {/* With Cookies */}
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.65rem' }}>
-            <span style={{ fontSize: '1rem', flexShrink: 0, marginTop: '2px' }}>✨</span>
+            <span style={{ fontSize: '1rem', flexShrink: 0, marginTop: '2px' }}><Icon name="info" /></span>
             <div>
-              <strong style={{ fontSize: '0.8rem', color: '#34d399', display: 'block' }}>
+              <strong style={{ fontSize: '0.8rem', color: "#18865b", display: 'block' }}>
                 {t.cookieWarning.withCookiesTitle}
               </strong>
-              <span style={{ fontSize: '0.74rem', color: '#cbd5e1' }}>
+              <span style={{ fontSize: '0.74rem', color: "var(--text-primary)" }}>
                 {t.cookieWarning.withCookiesDesc}
               </span>
             </div>
@@ -160,7 +159,7 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
             alignItems: 'center',
             gap: '0.5rem',
             fontSize: '0.76rem',
-            color: 'var(--text-secondary, #94a3b8)',
+            color: "var(--text-secondary, var(--text-primary))",
             cursor: 'pointer',
             marginBottom: '1.4rem',
             userSelect: 'none',
@@ -198,12 +197,12 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
               padding: '0.8rem 1.2rem',
               borderRadius: '9px',
               border: '1px solid rgba(16, 185, 129, 0.5)',
-              background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-              color: '#ffffff',
+              background: "var(--bg-surface-hover)",
+              color: "var(--text-primary)",
               fontWeight: 700,
               fontSize: '0.88rem',
               cursor: 'pointer',
-              boxShadow: '0 4px 18px rgba(16, 185, 129, 0.4)',
+              boxShadow: "none",
               transition: 'all 0.15s ease',
               display: 'flex',
               alignItems: 'center',
@@ -231,9 +230,9 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
                 flex: 1,
                 padding: '0.65rem 1rem',
                 borderRadius: '8px',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
-                background: 'rgba(255, 255, 255, 0.05)',
-                color: 'var(--text-secondary, #94a3b8)',
+                border: "1px solid rgba(35, 43, 57, 0.066)",
+                background: "rgba(35, 43, 57, 0.028)",
+                color: "var(--text-secondary, var(--text-primary))",
                 fontWeight: 600,
                 fontSize: '0.82rem',
                 cursor: 'pointer',
@@ -258,7 +257,7 @@ export const CookieWarningModal: React.FC<CookieWarningModalProps> = ({
                 borderRadius: '8px',
                 border: '1px solid rgba(245, 158, 11, 0.4)',
                 background: 'rgba(245, 158, 11, 0.12)',
-                color: '#fbbf24',
+                color: "#916100",
                 fontWeight: 600,
                 fontSize: '0.82rem',
                 cursor: 'pointer',

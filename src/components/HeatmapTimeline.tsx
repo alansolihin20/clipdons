@@ -144,18 +144,18 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
             <span style={{
               fontSize: '0.62rem',
               fontWeight: 500,
-              color: 'rgba(255,255,255,0.3)',
-              background: 'rgba(255,255,255,0.06)',
+              color: "rgba(29, 32, 39, 0.55)",
+              background: "rgba(35, 43, 57, 0.033)",
               padding: '0.1rem 0.4rem',
               borderRadius: '4px',
-              border: '1px solid rgba(255,255,255,0.1)'
+              border: "1px solid rgba(35, 43, 57, 0.055)"
             }}>{t.heatmap.notAvailable}</span>
           )}
         </span>
         <span>{formatTime(currentTime)} / {formatTime(duration)}</span>
       </div>
       
-      <div style={{ position: 'relative', background: 'rgba(5, 7, 15, 0.6)', borderRadius: '8px', border: '1px solid var(--border-color)', padding: '2px', overflow: 'hidden' }}>
+      <div style={{ position: 'relative', background: "var(--bg-inset)", borderRadius: '8px', border: '1px solid var(--border-color)', padding: '2px', overflow: 'hidden' }}>
         <svg
           ref={svgRef}
           width="100%"
@@ -270,8 +270,8 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
               position: 'absolute',
               top: '4px',
               left: `${Math.min(svgWidth - 90, Math.max(10, hoverX - 45))}px`,
-              background: 'rgba(15, 23, 42, 0.95)',
-              border: '1px solid rgba(255, 255, 255, 0.1)',
+              background: "var(--bg-inset)",
+              border: "1px solid rgba(35, 43, 57, 0.055)",
               borderRadius: '4px',
               padding: '2px 6px',
               fontSize: '0.65rem',
@@ -280,7 +280,7 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
-              boxShadow: '0 4px 6px rgba(0, 0, 0, 0.3)',
+              boxShadow: "none",
               zIndex: 10,
             }}
           >
@@ -305,7 +305,7 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
             </span>
             {activeClip && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                <span style={{ width: '8px', height: '8px', borderRadius: '2px', border: '1px dashed var(--secondary)', background: 'rgba(255, 94, 58, 0.1)' }}></span>
+                <span style={{ width: '8px', height: '8px', borderRadius: '2px', border: '1px dashed var(--secondary)', background: "rgba(32, 109, 230, 0.1)" }}></span>
                 {t.heatmap.activeClipZone}
               </span>
             )}

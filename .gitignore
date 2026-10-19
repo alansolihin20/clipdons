@@ -153,3 +153,5 @@ $RECYCLE.BIN/
 *.key
 *.p12
 *.pfx
+# Local ChatGPT credentials (never commit)
+.cliploop/

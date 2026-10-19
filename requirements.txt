@@ -8,6 +8,11 @@ python-dotenv>=1.0.0
 # Gemini AI (Google GenAI SDK)
 google-genai>=2.0.0
 
+# Official Sign in with ChatGPT (local OAuth + Responses streaming)
+httpx>=0.28.0
+PyJWT[crypto]>=2.10.0,<3
+filelock>=3.16.0
+
 # Video Downloaders & Streaming (YouTube & Google Drive)
 yt-dlp>=2026.0.0
 youtube-transcript-api>=1.2.0

@@ -1,3 +1,4 @@
+import { Icon } from './Icon';
 import React, { useState } from 'react';
 import { useLanguage } from '../locales';
 import type {
@@ -127,7 +128,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
         {/* Header */}
         <div className="studio-modal-header">
           <div className="studio-header-title">
-            <div className="studio-icon-badge">🎬</div>
+            <div className="studio-icon-badge"><Icon name="video" /></div>
             <div>
               <div className="studio-title-row">
                 <h2>{t.studio.heading}</h2>
@@ -250,10 +251,10 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                       </div>
                       <div className="pill-group framing-pills" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                         {[
-                          { id: 'auto', label: t.studio.framingAuto || '🤖 AI Auto' },
-                          { id: 'center', label: t.studio.framingCenter || '🎯 Center (50%)' },
-                          { id: 'left', label: t.studio.framingLeft || '⬅️ Left Focus (35%)' },
-                          { id: 'right', label: t.studio.framingRight || '➡️ Right Focus (65%)' },
+                          { id: 'auto', label: t.studio.framingAuto || ' AI Auto' },
+                          { id: 'center', label: t.studio.framingCenter || ' Center (50%)' },
+                          { id: 'left', label: t.studio.framingLeft || ' Left Focus (35%)' },
+                          { id: 'right', label: t.studio.framingRight || ' Right Focus (65%)' },
                         ].map(opt => (
                           <button
                             key={opt.id}
@@ -307,7 +308,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                     <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
                       {t.studio.facecamPositionLabel || 'Facecam Position in Source:'}
                     </span>
-                    <span style={{ fontSize: '0.72rem', color: '#38bdf8', background: 'rgba(56, 189, 248, 0.12)', border: '1px solid rgba(56, 189, 248, 0.25)', padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
+                    <span style={{ fontSize: '0.72rem', color: "var(--primary)", background: "rgba(32, 109, 230, 0.12)", border: "1px solid rgba(32, 109, 230, 0.18)", padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
                       {facecamPosition === 'auto' ? 'AI AUTO-DETECT' : facecamPosition.toUpperCase().replace('_', '-')}
                     </span>
                   </div>
@@ -339,7 +340,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
             <div className="studio-section">
               <label className="studio-label">
                 <span>{t.studio.titleBannerTitle}</span>
-                <span className="studio-tag" style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#60a5fa' }}>
+                <span className="studio-tag" style={{ background: "rgba(32, 109, 230, 0.18)", color: "var(--primary)" }}>
                   {aspectRatio === '9:16' ? 'Position: 4:3 Upper Edge' : 'On Top of Content'}
                 </span>
               </label>
@@ -395,7 +396,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
             <div className="studio-section">
               <label className="studio-label">
                 <span>{t.studio.subtitlesTitle}</span>
-                <span className="studio-tag" style={{ background: 'rgba(34, 197, 94, 0.2)', color: '#4ade80' }}>
+                <span className="studio-tag" style={{ background: 'rgba(34, 197, 94, 0.2)', color: "#18865b" }}>
                   {t.studio.strictlyOneLine}
                 </span>
               </label>
@@ -587,9 +588,9 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                     type="button"
                     onClick={handleToggleAll}
                     style={{
-                      background: selectedClips.length === availableClips.length ? 'rgba(239, 68, 68, 0.12)' : 'rgba(168, 85, 247, 0.15)',
-                      border: selectedClips.length === availableClips.length ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid rgba(168, 85, 247, 0.4)',
-                      color: selectedClips.length === availableClips.length ? '#f87171' : 'var(--primary, #a855f7)',
+                      background: selectedClips.length === availableClips.length ? "rgba(32, 109, 230, 0.12)" : "rgba(32, 109, 230, 0.15)",
+                      border: selectedClips.length === availableClips.length ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(32, 109, 230, 0.18)",
+                      color: selectedClips.length === availableClips.length ? "#c53b3b" : "var(--primary, var(--primary))",
                       borderRadius: '5px',
                       padding: '0.18rem 0.5rem',
                       fontSize: '0.72rem',
@@ -621,8 +622,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                         <span className="batch-clip-title">
                           {clip.title_suggestion || clip.title}
                         </span>
-                        <span className="batch-clip-ts">
-                          ⏱️ {Math.floor(clip.start_time / 60)}:{(clip.start_time % 60).toFixed(0).padStart(2, '0')} -{' '}
+                        <span className="batch-clip-ts"><Icon name="clock" />{Math.floor(clip.start_time / 60)}:{(clip.start_time % 60).toFixed(0).padStart(2, '0')} -{' '}
                           {Math.floor(clip.end_time / 60)}:{(clip.end_time % 60).toFixed(0).padStart(2, '0')} (
                           {(clip.end_time - clip.start_time).toFixed(0)}s)
                         </span>
@@ -655,10 +655,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                             <span className="reticle-bracket bottom-left"></span>
                             <span className="reticle-bracket bottom-right"></span>
                             <div className="skeleton-avatar">
-                              <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                                <circle cx="12" cy="7" r="4"></circle>
-                              </svg>
+                              <Icon name="settings" />
                             </div>
                           </div>
                           <div className="skeleton-label-wrap">
@@ -682,18 +679,15 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                       {streamerPreset === 'pip_corner' && (
                         <div className="wireframe-pip-box">
                           <div className="wireframe-pip-skeleton">
-                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                              <circle cx="12" cy="7" r="4"></circle>
-                            </svg>
+                            <Icon name="settings" />
                             <span className="pip-skeleton-text">CAM</span>
                           </div>
-                          <div className="wireframe-pip-badge">🔴 CAM</div>
+                          <div className="wireframe-pip-badge"> CAM</div>
                         </div>
                       )}
                       {streamerPreset === 'split_top_cam' && (
                         <div className="wireframe-gameplay-badge">
-                          🎮 GAMEPLAY ({aspectRatio})
+                           GAMEPLAY ({aspectRatio})
                         </div>
                       )}
                     </div>

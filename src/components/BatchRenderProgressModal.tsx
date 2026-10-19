@@ -1,3 +1,4 @@
+import { Icon } from './Icon';
 import React from 'react';
 import { useLanguage } from '../locales';
 import type { BatchRenderProgress } from '../types';
@@ -88,7 +89,7 @@ export const BatchRenderProgressModal: React.FC<BatchRenderProgressModalProps> =
                         className="btn-download-clip"
                         title={t.batchProgress.downloadMp4Tooltip}
                       >
-                        ⬇️ MP4
+                         MP4
                       </a>
                     )}
                   </div>
@@ -107,7 +108,7 @@ export const BatchRenderProgressModal: React.FC<BatchRenderProgressModalProps> =
                             background: 'rgba(245, 158, 11, 0.18)',
                             border: '1px solid rgba(245, 158, 11, 0.5)',
                             borderRadius: '4px',
-                            color: '#fbbf24',
+                            color: "#916100",
                             fontSize: '0.68rem',
                             fontWeight: 700,
                             padding: '2px 8px',
@@ -116,7 +117,7 @@ export const BatchRenderProgressModal: React.FC<BatchRenderProgressModalProps> =
                           }}
                           title="Retry rendering this clip"
                         >
-                          {t.batchProgress.retryClip || '🔄 Retry'}
+                          {t.batchProgress.retryClip || ' Retry'}
                         </button>
                       )}
                     </div>
@@ -124,21 +125,20 @@ export const BatchRenderProgressModal: React.FC<BatchRenderProgressModalProps> =
                       <span
                         style={{
                           fontSize: '0.68rem',
-                          color: '#fca5a5',
+                          color: "#c53b3b",
                           maxWidth: '320px',
                           lineHeight: '1.3',
                           textAlign: 'right',
                           wordBreak: 'break-word',
-                          background: 'rgba(239, 68, 68, 0.12)',
+                          background: "rgba(32, 109, 230, 0.12)",
                           padding: '3px 8px',
                           borderRadius: '4px',
-                          border: '1px solid rgba(239, 68, 68, 0.3)',
+                          border: "1px solid rgba(32, 109, 230, 0.18)",
                           cursor: 'pointer'
                         }}
                         title="Click to copy full error message"
                         onClick={() => navigator.clipboard.writeText(clip.error_message || clip.error || '')}
-                      >
-                        ⚠️ {clip.error_message || clip.error}
+                      ><Icon name="warning" />{clip.error_message || clip.error}
                       </span>
                     )}
                   </div>
@@ -157,22 +157,22 @@ export const BatchRenderProgressModal: React.FC<BatchRenderProgressModalProps> =
                   type="button"
                   onClick={() => onRetryClip()}
                   style={{
-                    background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
+                    background: "var(--bg-surface-hover)",
                     border: '1px solid rgba(245, 158, 11, 0.7)',
-                    color: '#ffffff',
+                    color: "var(--text-primary)",
                     fontWeight: 700,
                     fontSize: '0.75rem',
                     padding: '0.4rem 0.85rem',
                     borderRadius: '6px',
                     cursor: 'pointer',
-                    boxShadow: '0 0 10px rgba(245, 158, 11, 0.35)',
+                    boxShadow: "none",
                     transition: 'all 0.2s ease',
                   }}
                   title="Retry all failed clips"
                 >
                   {t.batchProgress.retryAllFailed
                     ? t.batchProgress.retryAllFailed(progress.clips.filter(c => c.status === 'error').length)
-                    : `🔄 Retry Failed (${progress.clips.filter(c => c.status === 'error').length})`}
+                    : ` Retry Failed (${progress.clips.filter(c => c.status === 'error').length})`}
                 </button>
               )}
               {progress.zip_url && (

@@ -1,7 +1,13 @@
-from typing import List, Optional, Union
+from typing import List, Literal, Optional, Union
 from pydantic import BaseModel, Field
 
 class ViralClip(BaseModel):
+    goal_time: Optional[float] = None
+    goal_id: Optional[str] = None
+    replay_start: Optional[float] = None
+    replay_end: Optional[float] = None
+    replay_included: Optional[bool] = None
+    detection_evidence: Optional[str] = None
     title: str = Field(description="Catchy clip title, max 8 words. MUST NEVER use first-person pronouns ('I', 'me', 'my', 'saya', 'aku'). Attribute to the speaker/host by name, role, or use objective framing.")
     start_time: float = Field(description="Clip start in seconds, aligned to a sentence boundary")
     end_time: float = Field(description="Clip end in seconds, aligned to a sentence boundary")
@@ -29,10 +35,14 @@ class VideoAnalysis(BaseModel):
     clips: List[ViralClipGemini] = Field(description="List of viral clip candidates, sorted by virality_score desc")
 
 class AnalyzeRequest(BaseModel):
+    provider: Literal['gemini', 'chatgpt'] = 'gemini'
+    chatgpt_account_id: Optional[str] = None
+    analysis_mode: Literal['regular', 'football'] = 'regular'
+    football_versions: Literal[1, 2] = 1
     url: str = Field(..., description="YouTube video URL")
     duration: str = Field("30s", description="Target clip duration: '15s', '30s', '60s', or 'auto'")
     api_key: Optional[str] = Field(None, description="Optional custom Gemini API key provided by the user")
-    model: Optional[str] = Field("gemini-2.5-flash", description="Preferred Gemini model name")
+    model: Optional[str] = Field("gemini-3.8-flash", description="Preferred Gemini model name")
     custom_prompt: Optional[str] = Field(None, description="Optional custom focus prompt for clips search")
     range_start: Optional[float] = Field(None, description="Search range start in seconds")
     range_end: Optional[float] = Field(None, description="Search range end in seconds")
@@ -54,7 +64,21 @@ class TranscriptLine(BaseModel):
     text: str
     engagement: Optional[float] = None
 
+class FootballHighlight(BaseModel):
+    title: str
+    duration: float
+    segments: List[ViralClip]
+
+
+class FootballPlanRequest(BaseModel):
+    clips: List[ViralClip]
+    versions: Literal[1, 2] = 1
+
+
 class AnalyzeResponse(BaseModel):
+    football_highlights: List[FootballHighlight] = Field(default_factory=list)
+    analysis_mode: Literal['regular', 'football'] = 'regular'
+    football_versions: Literal[1, 2] = 1
     video_id: str
     title: str
     channel: Optional[str] = None
