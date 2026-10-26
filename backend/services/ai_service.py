@@ -59,8 +59,17 @@ def get_flash_models_for_key(client: genai.Client) -> List[str]:
     combined_pool = list(dict.fromkeys(discovered or KNOWN_FLASH_MODELS))
     # Prefer newer general-purpose models.
     ordered = sorted(combined_pool, key=parse_gemini_model_sort_key, reverse=True)
+    # Spread fallbacks across model versions first: when one family is
+    # overloaded (503), its siblings usually are too, while other families are not.
+    diverse, seen_families = [], set()
+    for name in ordered:
+        family = parse_gemini_model_sort_key(name)[:2]  # (major, minor)
+        if family not in seen_families:
+            seen_families.add(family)
+            diverse.append(name)
+    diverse += [n for n in ordered if n not in diverse]
     # Bound fallback attempts.
-    return ordered[:4]
+    return diverse[:4]
 
 
 def list_available_gemini_models(api_key: str = "") -> List[str]:

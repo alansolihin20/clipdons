@@ -1219,12 +1219,12 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
 
             for idx, model_name in enumerate(models_to_try):
                 next_model_hint = models_to_try[idx + 1] if idx + 1 < len(models_to_try) else None
-                MAX_RETRIES = 1
+                MAX_RETRIES = 3  # retries only for transient 503/500 overload errors
                 MODEL_TIMEOUT_SEC = 120.0  # 120s best-practice timeout for comprehensive video analysis
 
                 for attempt in range(MAX_RETRIES):
                     if attempt > 0:
-                        wait = 2
+                        wait = 3 * attempt  # 3s, 6s backoff for overload spikes
                         yield _sse({
                             "step": 4,
                             "step_progress": 25,
