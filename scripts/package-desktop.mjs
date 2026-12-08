@@ -51,7 +51,7 @@ const ebBin = path.join(
 );
 
 const args = isMacTarget ? ['--mac', 'dmg'] : ['--win', 'nsis', 'portable'];
-args.push(`-c.directories.output=${stageOutDir}`);
+args.push('--publish', 'never', `-c.directories.output=${stageOutDir}`);
 
 console.log(`[package-desktop] Running electron-builder (${targetArg}) -> ${stageOutDir}`);
 const res = spawnSync(ebBin, args, {
