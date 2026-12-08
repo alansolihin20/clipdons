@@ -325,10 +325,9 @@ def ensure_ffmpeg_in_path():
                     logger.info(f"Auto-added subtitle-capable FFmpeg to PATH: {bin_dir}")
                     break
 
-    # Re-assign unified PATH
+    # Re-assign unified PATH (avoid duplicate 'Path' key on non-Windows/Windows quirks)
     new_path = os.pathsep.join(path_parts)
     os.environ["PATH"] = new_path
-    os.environ["Path"] = new_path
 
 
 import threading
@@ -606,6 +605,17 @@ def get_yt_dlp_base_cmd(
             has_active_cookies = True
             logger.info(f"Using YouTube cookies from: {eff}")
             cmd.extend(["--cookies", str(eff)])
+
+    # Always pass --ffmpeg-location explicitly so yt-dlp finds bundled ffmpeg/ffprobe
+    # reliably inside packaged .exe/.app builds regardless of OS PATH lookups.
+    bundled_ffmpeg_dir = os.environ.get("FFMPEG_BIN_DIR", "").strip()
+    ffmpeg_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    if bundled_ffmpeg_dir and (Path(bundled_ffmpeg_dir) / ffmpeg_name).exists():
+        cmd.extend(["--ffmpeg-location", str(Path(bundled_ffmpeg_dir).resolve())])
+    else:
+        resolved_ffmpeg = shutil.which("ffmpeg")
+        if resolved_ffmpeg:
+            cmd.extend(["--ffmpeg-location", str(Path(resolved_ffmpeg).resolve().parent)])
 
     cmd.append("--force-ipv4")
     return cmd

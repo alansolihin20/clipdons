@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -149,6 +150,20 @@ class DownloadClipSegmentCacheTests(unittest.TestCase):
                 )
                 self.assertEqual(Path(out).name, "batch_clip_0_raw.mp4")
                 self.assertEqual(sliced_inputs, ["upload_abc123.mp4"])
+
+    def test_yt_dlp_base_cmd_passes_bundled_ffmpeg_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            ffmpeg_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+            (bin_dir / ffmpeg_name).write_bytes(b"fake")
+
+            with patch.dict(os.environ, {"FFMPEG_BIN_DIR": str(bin_dir)}):
+                cmd = video_engine.get_yt_dlp_base_cmd(include_cookies=False)
+
+            self.assertIn("--ffmpeg-location", cmd)
+            idx = cmd.index("--ffmpeg-location")
+            self.assertEqual(Path(cmd[idx + 1]), bin_dir.resolve())
 
 
 if __name__ == "__main__":

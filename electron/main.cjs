@@ -162,8 +162,10 @@ function startBackendSidecar(port) {
     PYTHONUNBUFFERED: '1',
   };
 
+  const pathPrefixDirs = [];
   if (fs.existsSync(ffmpegBinDir)) {
     env.FFMPEG_BIN_DIR = ffmpegBinDir;
+    pathPrefixDirs.push(ffmpegBinDir);
   }
 
   // Provide a portable Node.js shim backed by Electron's own runtime for yt-dlp EJS challenges
@@ -180,12 +182,21 @@ function startBackendSidecar(port) {
       fs.chmodSync(nodeShim, 0o755);
       env.CLIPDONS_NODE_SHIM = nodeShim;
     }
-    const curPath = env.PATH || env.Path || '';
-    env.PATH = curPath ? `${runtimeBinDir}${path.delimiter}${curPath}` : runtimeBinDir;
-    env.Path = env.PATH;
+    pathPrefixDirs.push(runtimeBinDir);
   } catch (shimErr) {
     logStream.write(`[ClipDons] Warning: could not create Node shim: ${shimErr.message}\n`);
   }
+
+  // Unify PATH/Path keys (critical on Windows where case-duplicate PATH/Path keys break spawn lookup)
+  let existingPath = '';
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'path') {
+      if (env[key]) existingPath = existingPath ? `${existingPath}${path.delimiter}${env[key]}` : env[key];
+      delete env[key];
+    }
+  }
+  const combinedPath = [...pathPrefixDirs, ...(existingPath ? [existingPath] : [])].join(path.delimiter);
+  env.PATH = combinedPath;
 
   // If falling back to scripts/start-backend.js in dev, run with system node
   const cmd = spec.useNodeScript ? 'node' : spec.cmd;

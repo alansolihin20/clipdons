@@ -164,6 +164,27 @@ print(f"Relocated {len([p for p in lib_dir.glob('*.dylib') if not p.name.startsw
 function stageWinFFmpeg() {
   const localAppData = process.env.LOCALAPPDATA || '';
   const userProfile = process.env.USERPROFILE || '';
+  const isShimDir = (dirPath) => /[\\/](chocolatey[\\/]bin|scoop[\\/]shims|winget[\\/]links)$/i.test(dirPath.replace(/[\\/]+$/, ''));
+  const verifyStagedWinFFmpeg = (dirPath) => {
+    const ff = path.join(dirPath, 'ffmpeg.exe');
+    const fp = path.join(dirPath, 'ffprobe.exe');
+    if (!fs.existsSync(ff) || !fs.existsSync(fp)) return false;
+    // Skip tiny wrapper/shim executables (< 1 MB) such as Chocolatey or Scoop shims
+    if (fs.statSync(ff).size < 1024 * 1024 || fs.statSync(fp).size < 1024 * 1024) return false;
+    const probeRes = spawnSync(fp, ['-version'], {
+      env: { PATH: dirPath, SystemRoot: process.env.SystemRoot || 'C:\\Windows' },
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    if (probeRes.status !== 0) return false;
+    const filterRes = spawnSync(ff, ['-hide_banner', '-filters'], {
+      env: { PATH: dirPath, SystemRoot: process.env.SystemRoot || 'C:\\Windows' },
+      encoding: 'utf8',
+      timeout: 25000,
+    });
+    return filterRes.status === 0 && /^\s*\S+\s+subtitles\s+/m.test(filterRes.stdout || '');
+  };
+
   const candidates = [
     path.join(rootDir, 'resources_stage', 'bin'),
     'C:\\ffmpeg\\bin',
@@ -172,12 +193,16 @@ function stageWinFFmpeg() {
     localAppData ? path.join(localAppData, 'Programs', 'ffmpeg', 'bin') : '',
   ].filter(Boolean);
 
-  // Also check PATH
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  // Also check PATH (excluding shim directories like Chocolatey\bin / Scoop\shims)
+  const pathDirs = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
   for (const d of [...candidates, ...pathDirs]) {
+    if (isShimDir(d)) {
+      console.log(`[ffmpeg] Skipping Windows shim directory: ${d}`);
+      continue;
+    }
     const ff = path.join(d, 'ffmpeg.exe');
     const fp = path.join(d, 'ffprobe.exe');
-    if (fs.existsSync(ff) && fs.existsSync(fp) && hasSubtitlesFilter(ff)) {
+    if (fs.existsSync(ff) && fs.existsSync(fp) && fs.statSync(ff).size >= 1024 * 1024 && hasSubtitlesFilter(ff)) {
       if (path.resolve(d) !== path.resolve(stageBinDir)) {
         cleanStageBin();
         for (const f of fs.readdirSync(d)) {
@@ -186,8 +211,12 @@ function stageWinFFmpeg() {
           }
         }
       }
-      console.log(`[ffmpeg] Staged Windows FFmpeg from ${d}`);
-      return;
+      if (verifyStagedWinFFmpeg(stageBinDir)) {
+        const mb = (fs.statSync(path.join(stageBinDir, 'ffmpeg.exe')).size / (1024 * 1024)).toFixed(1);
+        console.log(`[ffmpeg] Staged and verified Windows FFmpeg from ${d} (${mb} MB, subtitles=OK)`);
+        return;
+      }
+      console.warn(`[ffmpeg] Candidate ${d} failed standalone verification after copy; trying next source...`);
     }
   }
 
@@ -217,7 +246,13 @@ function stageWinFFmpeg() {
   }
   fs.rmSync(dlZip, { force: true });
   fs.rmSync(tmpExtract, { recursive: true, force: true });
-  console.log('[ffmpeg] Staged Windows FFmpeg OK.');
+
+  if (!verifyStagedWinFFmpeg(stageBinDir)) {
+    console.error('[ffmpeg] Downloaded Windows FFmpeg failed standalone verification in resources_stage/bin.');
+    process.exit(1);
+  }
+  const mb = (fs.statSync(path.join(stageBinDir, 'ffmpeg.exe')).size / (1024 * 1024)).toFixed(1);
+  console.log(`[ffmpeg] Staged and verified portable Windows FFmpeg (${mb} MB, subtitles=OK).`);
 }
 
 if (process.platform === 'darwin') {
