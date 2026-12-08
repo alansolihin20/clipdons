@@ -275,8 +275,13 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
 
             {/* 2. Streamer Facecam Presets */}
             <div className="studio-section">
-              <label className="studio-label">
+              <label className="studio-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span>{t.studio.streamerTitle}</span>
+                {streamerPreset === 'split_top_cam' && (
+                  <span className="badge-preset-active" style={{ fontSize: '0.68rem', background: '#16a34a', color: '#fff', padding: '0.15rem 0.5rem', borderRadius: '4px', fontWeight: 600 }}>
+                    🎮 AKTIF: ATAS WEBCAM / BAWAH GAME
+                  </span>
+                )}
               </label>
               <div className="streamer-presets-row">
                 <button
@@ -300,7 +305,26 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                 >
                   {t.studio.streamerPip}
                 </button>
+                <button
+                  type="button"
+                  className={`streamer-btn ${streamerPreset === 'split_broll' ? 'active' : ''}`}
+                  onClick={() => setStreamerPreset('split_broll')}
+                >
+                  🎮 Gameplay Split
+                </button>
               </div>
+
+              {streamerPreset === 'split_top_cam' && (
+                <div style={{ marginTop: '0.75rem', background: 'rgba(34, 197, 94, 0.08)', border: '1px solid rgba(34, 197, 94, 0.25)', borderRadius: '8px', padding: '0.65rem 0.85rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600, fontSize: '0.82rem', color: '#16a34a' }}>
+                    <span>🎮</span>
+                    <span>Mode Gaming Streamer Aktif</span>
+                  </div>
+                  <p style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', margin: '0.35rem 0 0 0', lineHeight: 1.45 }}>
+                    Bagian <strong>atas</strong> otomatis memotong Webcam Streamer (1080×810), dan bagian <strong>bawah</strong> menampilkan Layar Gameplay (1080×1110).
+                  </p>
+                </div>
+              )}
 
               {streamerPreset !== 'none' && (
                 <div style={{ marginTop: '0.85rem' }}>
@@ -643,37 +667,51 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
             >
               {/* Background (Black or Blurred) */}
               <div className={`wireframe-bg ${backgroundStyle === 'blurred' && aspectRatio !== '9:16' && aspectRatio !== '16:9_landscape' ? 'blurred-ambient' : 'black-bg'}`}>
-                <div className={`wireframe-single-layout ${streamerPreset === 'split_top_cam' ? 'split-active' : ''}`}>
+                <div className={`wireframe-single-layout ${streamerPreset === 'split_top_cam' || streamerPreset === 'split_broll' ? 'split-active' : ''}`} style={streamerPreset === 'split_top_cam' || streamerPreset === 'split_broll' ? { display: 'flex', flexDirection: 'column', height: '100%', width: '100%' } : undefined}>
                   {streamerPreset === 'split_top_cam' && (
                     <>
-                      <div className={`wireframe-split-cam-box aspect-${aspectRatio.replace(':', '').replace('_', '')}`}>
-                        <div className="wireframe-facecam-skeleton">
-                          <div className="skeleton-grid-mesh"></div>
-                          <div className="skeleton-reticle">
-                            <span className="reticle-bracket top-left"></span>
-                            <span className="reticle-bracket top-right"></span>
-                            <span className="reticle-bracket bottom-left"></span>
-                            <span className="reticle-bracket bottom-right"></span>
-                            <div className="skeleton-avatar">
-                              <Icon name="settings" />
-                            </div>
-                          </div>
-                          <div className="skeleton-label-wrap">
-                            <span className="skeleton-main-label">STREAMER CAM</span>
-                            <span className="skeleton-sub-label">
-                              {facecamPosition === 'auto' ? `AUTO FACE-CROP (${aspectRatio})` : `${facecamPosition.toUpperCase().replace('_', '-')} CROP (${aspectRatio})`}
-                            </span>
-                          </div>
+                      <div
+                        className={`wireframe-split-cam-box aspect-${aspectRatio.replace(':', '').replace('_', '')}`}
+                        style={{
+                          width: '100%',
+                          height: '52%',
+                          flex: '1 1 52%',
+                          position: 'relative',
+                          overflow: 'hidden',
+                          background: '#090d16',
+                          borderRadius: '8px 8px 0 0',
+                          border: '1.5px solid rgba(56, 189, 248, 0.45)',
+                          borderBottom: 'none',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center'
+                        }}
+                      >
+                        <div style={{ textAlign: 'center', color: '#94a3b8' }}>
+                          <span style={{ fontSize: '1.8rem', display: 'block', marginBottom: '0.2rem' }}>📷</span>
+                          <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#38bdf8', display: 'block' }}>WEBCAM STREAMER</span>
+                          <span style={{ fontSize: '0.68rem', display: 'block', opacity: 0.85 }}>
+                            {facecamPosition === 'auto' ? 'AI AUTO-CROP (Wajah Streamer)' : `CROP SUDUT: ${facecamPosition.toUpperCase().replace('_', '-')}`}
+                          </span>
                         </div>
-                        <div className="wireframe-cam-badge">
-                          <span className="live-dot"></span> FACECAM ({facecamPosition === 'auto' ? 'AI AUTO' : facecamPosition.toUpperCase().replace('_', '-')})
+                        <div className="wireframe-cam-badge" style={{ position: 'absolute', top: '8px', left: '8px', zIndex: 10 }}>
+                          <span className="live-dot"></span> 🎮 WEBCAM STREAMER ({facecamPosition === 'auto' ? 'AI AUTO' : facecamPosition.toUpperCase().replace('_', '-')})
                         </div>
                       </div>
-                      <div className="wireframe-split-divider"></div>
+                      <div className="wireframe-split-divider" style={{ width: '100%', height: '3px', margin: 0 }}></div>
                     </>
                   )}
 
-                  <div className={`wireframe-content-box aspect-${aspectRatio.replace(':', '').replace('_', '')} ${streamerPreset === 'split_top_cam' ? 'split-mode' : ''}`}>
+                  <div
+                    className={`wireframe-content-box aspect-${aspectRatio.replace(':', '').replace('_', '')} ${streamerPreset === 'split_top_cam' ? 'split-mode' : ''}`}
+                    style={
+                      streamerPreset === 'split_top_cam'
+                        ? { height: '48%', flex: '1 1 48%', width: '100%', borderRadius: '0 0 8px 8px', overflow: 'hidden', position: 'relative' }
+                        : streamerPreset === 'split_broll'
+                        ? { height: '50%', flex: '1 1 50%' }
+                        : undefined
+                    }
+                  >
                     <div className="wireframe-content-inner">
                       <span className="content-ratio-tag">{aspectRatio === '16:9_landscape' ? '16:9 Landscape' : aspectRatio}</span>
                       {streamerPreset === 'pip_corner' && (
@@ -692,6 +730,19 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {streamerPreset === 'split_broll' && (
+                    <div style={{ height: '50%', flex: '1 1 50%', background: '#090d16', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', overflow: 'hidden', borderTop: '2px solid rgba(56, 189, 248, 0.4)' }}>
+                      <div style={{ textAlign: 'center', color: '#94a3b8', padding: '0.85rem' }}>
+                        <span style={{ fontSize: '1.6rem', display: 'block', marginBottom: '0.2rem' }}>🎮</span>
+                        <span style={{ fontSize: '0.74rem', fontWeight: 600, color: '#38bdf8', display: 'block' }}>VIRAL B-ROLL / GAMEPLAY</span>
+                        <span style={{ fontSize: '0.64rem', display: 'block', opacity: 0.8 }}>Siap diloop di bagian bawah</span>
+                      </div>
+                      <div className="wireframe-gameplay-badge" style={{ bottom: '8px', right: '8px', top: 'auto' }}>
+                        🎮 B-ROLL BOTTOM
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Title Overlay Positioned Directly on Top of Content Box */}

@@ -37,6 +37,8 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv*/
+venv*/
 venv/
 env/
 ENV/
@@ -155,3 +157,9 @@ $RECYCLE.BIN/
 *.pfx
 # Local ChatGPT credentials (never commit)
 .cliploop/
+
+# Desktop packaging stages & outputs
+dist_installer/
+resources_stage/
+build_pyinstaller/
+!build/entitlements.mac.plist

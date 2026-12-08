@@ -34,6 +34,12 @@ def verify_admin_access(
     return True
 
 
+@router.get("/api/health")
+async def health_check():
+    """Lightweight readiness probe for desktop Electron sidecar & Docker healthchecks."""
+    return {"status": "ok", "service": "clipdons-backend"}
+
+
 @router.get("/api/temp-storage-info")
 async def get_temp_storage_info():
     """Returns total files, bytes, and formatted size of temp download storage."""

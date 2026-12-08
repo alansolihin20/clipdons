@@ -57,7 +57,16 @@ async def run_raw_download_job(
             for d in [UPLOADS_DIR, TEMP_DIR, EXPORTS_DIR]:
                 if d.exists():
                     for f in d.iterdir():
-                        if f.is_file() and (f.name.lower() == clean_vname.lower() or clean_vname.lower() in f.name.lower() or f.stem.lower() in clean_vname.lower()):
+                        if (
+                            f.is_file()
+                            and not f.name.startswith(".")
+                            and not f.name.startswith("sub_cache_")
+                            and not f.name.startswith("sub_prev_")
+                            and not f.name.startswith("yt_audio_")
+                            and "_clip_" not in f.name
+                            and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]
+                            and (f.name.lower() == clean_vname.lower() or clean_vname.lower() in f.name.lower() or f.stem.lower() in clean_vname.lower())
+                        ):
                             local_src = str(f)
                             break
                 if local_src:
@@ -121,7 +130,14 @@ async def run_raw_clip_download_job(
         for d in all_dirs:
             if d.exists():
                 for f in d.iterdir():
-                    if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
+                    if (
+                        f.is_file()
+                        and not f.name.startswith(".")
+                        and not f.name.startswith("sub_cache_")
+                        and not f.name.startswith("sub_prev_")
+                        and not f.name.startswith("yt_audio_")
+                        and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]
+                    ):
                         if clean_vname and (clean_vname.lower() in f.name.lower() or f.name.lower() in clean_vname.lower()):
                             local_candidates.append(f)
                         elif raw_vid_id and len(raw_vid_id) >= 4 and raw_vid_id in f.name:

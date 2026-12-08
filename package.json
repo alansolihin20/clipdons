@@ -1,15 +1,25 @@
 {
   "name": "cheat-clip-pro",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "ClipDons AI Viral Video Studio Desktop",
+  "author": "ClipDons",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "concurrently --prefix \"[{name}]\" --names \"frontend,backend\" -c \"cyan,magenta\" \"npm run dev-frontend\" \"npm run dev-backend\"",
     "dev-frontend": "vite",
     "dev-backend": "node scripts/start-backend.js",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "desktop:icons": "node scripts/generate-icons.mjs",
+    "desktop:ffmpeg": "node scripts/prepare-ffmpeg.mjs",
+    "desktop:backend": "node scripts/build-backend.mjs",
+    "desktop:prepare": "npm run build && npm run desktop:icons && npm run desktop:ffmpeg && npm run desktop:backend",
+    "electron:dev": "npm run build && npx electron .",
+    "build:dmg": "npm run desktop:prepare && node scripts/package-desktop.mjs mac",
+    "build:exe": "npm run desktop:prepare && node scripts/package-desktop.mjs win"
   },
   "dependencies": {
     "@ffmpeg/ffmpeg": "^0.12.15",
@@ -24,6 +34,8 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
     "concurrently": "^10.0.3",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "eslint": "^10.3.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.2",

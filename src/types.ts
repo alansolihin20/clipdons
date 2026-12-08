@@ -11,6 +11,37 @@ export interface TranscriptLine {
   engagement?: number;
 }
 
+export interface SubtitleWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export interface SubtitleCue {
+  start: number;
+  end: number;
+  text: string;
+  words?: SubtitleWord[];
+}
+
+export interface FramingKeyframe {
+  time: number;
+  pan_x: number;
+}
+
+export interface ClipStoryStage {
+  order: number;
+  role: string;
+  start_time: number;
+  end_time: number;
+  transcript_excerpt?: string;
+}
+
+export interface ClipVisualDirective {
+  relative_timestamp: string;
+  action: string;
+}
+
 export interface ViralClip {
   goal_id?: string;
   replay_start?: number;
@@ -22,12 +53,20 @@ export interface ViralClip {
   start_time: number;
   end_time: number;
   hook_time?: number;
+  hook_reorder_start?: number | null;
+  hook_reorder_end?: number | null;
   virality_score: number;
   key_quotes: string[];
   transcript: string;
+  custom_subtitles?: SubtitleCue[];
+  subtitles_translated_to?: string;
+  framing_keyframes?: FramingKeyframe[];
   title_suggestion?: string;
   caption_suggestion?: string;
   hashtag_suggestion?: string;
+  hook_variations?: string[];
+  story_structure?: ClipStoryStage[];
+  visual_instructions?: ClipVisualDirective[];
 }
 
 export interface FootballHighlight {
@@ -39,7 +78,7 @@ export interface FootballHighlight {
 export interface AnalyzeResponse {
   football_highlights?: FootballHighlight[];
   football_versions?: 1 | 2;
-  analysis_mode?: 'regular' | 'football';
+  analysis_mode?: 'regular' | 'football' | 'gaming';
   video_id: string;
   title: string;
   duration: number;
@@ -72,12 +111,69 @@ export type CaptionFont =
   | 'Anton' 
   | 'Poppins' 
   | 'Arial Black'
+  | 'Luckiest Guy'
+  | 'Oswald'
+  | 'Rubik'
+  | 'Kanit'
+  | 'Changa One'
+  | 'Comic Neue'
   | (string & {});
+
+export type SubtitleAnimationOption = 
+  | 'editorial_kinetic'
+  | 'viral_big_small'
+  | 'hormozi_slam'
+  | 'kinetic_wave'
+  | 'punch_contrast'
+  | 'subtle_pop'
+  | 'slide_up'
+  | 'color_jump'
+  | 'box_highlight'
+  | 'underline'
+  | 'glow_pulse'
+  | 'fade_in'
+  | 'karaoke_pop'
+  | 'static';
 export type TitlePosition = 'auto' | 'safe_zone' | 'middle' | 'none';
 export type TitleDurationOption = 'entire' | '5s' | '10s';
 export type SubtitlePositionMode = 'bottom' | 'center';
-export type StreamerPreset = 'none' | 'split_top_cam' | 'pip_corner';
-export type FacecamPosition = 'auto' | 'bottom_right' | 'top_right' | 'bottom_left' | 'top_left' | 'center' | 'left' | 'right';
+export type HookTemplateOption =
+  | 'classic'
+  | 'yellow_highlight'
+  | 'red_ribbon'
+  | 'emerald_data'
+  | 'breaking_ticker'
+  | 'podcast_quote'
+  | 'paper_note'
+  | 'clean_dark'
+  | 'news_red'
+  | 'gaming_purple'
+  | 'neon_cyan'
+  | 'gold_box'
+  | 'white_card'
+  | 'quote_bright'
+  | 'slide_dynamic'
+  | 'glitch_pop'
+  | 'typewriter_dark'
+  | 'sticky_note'
+  | 'sticker_bold'
+  | 'chat_notif';
+export type HookAnimationOption =
+  | 'none'
+  | 'pop'
+  | 'slide_down'
+  | 'slide_up'
+  | 'slide_right'
+  | 'fade'
+  | 'bounce'
+  | 'zoom';
+export type HookHighlightLineOption = 'auto' | '1' | '2' | '3' | 'none';
+export type HookVisualPresetOption = 'none' | 'glass_pill' | 'editorial_bar' | 'lower_third' | 'focus_frame' | 'kinetic_tag' | 'cinema_matte';
+export type VideoMotionOption = 'none' | 'slow_zoom_in' | 'slow_zoom_out' | 'hook_punch_zoom' | 'dynamic_pulse';
+export type HookTransitionOption = 'fadewhite' | 'zoomin' | 'smoothleft' | 'hblur' | 'fadeblack' | 'fade' | 'none';
+export type VideoFilterOption = 'none' | 'vivid' | 'cinematic' | 'warm' | 'cool' | 'contrast' | 'noir' | 'retro';
+export type StreamerPreset = 'none' | 'split_top_cam' | 'split_broll' | 'split_dual' | 'pip_corner';
+export type FacecamPosition = 'auto' | 'manual' | 'bottom_right' | 'top_right' | 'bottom_left' | 'top_left' | 'center' | 'left' | 'right';
 export type FontSizeOption = 'small' | 'medium' | 'big' | 'custom';
 export type TextCaseOption = 'uppercase' | 'capitalize' | 'lowercase';
 export type HardwareAccelOption = 'auto' | 'nvenc' | 'amf' | 'qsv' | 'cpu' | 'browser_wasm';
@@ -116,6 +212,13 @@ export interface RenderSettings {
   enableFaceTracking: boolean;
   streamerPreset: StreamerPreset;
   facecamPosition?: FacecamPosition;
+  facecamPanX?: number;
+  facecamPanY?: number;
+  facecamZoom?: number;
+  brollEnabled?: boolean;
+  brollFilePath?: string;
+  brollFileName?: string;
+  brollVideoUrl?: string;
   titleText?: string;
   titlePrefix?: string;
   titleSuffix?: string;
@@ -133,10 +236,31 @@ export interface RenderSettings {
   fontSize: FontSizeOption;
   fontSizePx?: number;
   textCase: TextCaseOption;
+  subtitleAnimation?: SubtitleAnimationOption;
+  subtitleLanguage?: 'id' | 'en';
+  subtitleTranslateTo?: string;
+  subtitlePrimaryColor?: string;
+  subtitleHighlightColor?: string;
+  subtitleOutlineColor?: string;
+  subtitleOutlineWidth?: number;
   titleYPercent?: number;
+  subtitleXPercent?: number;
   subtitleYPercent?: number;
   subtitlePositionMode?: SubtitlePositionMode;
   subtitleCenterYPercent?: number;
+  hookTemplate?: HookTemplateOption;
+  hookAnimation?: HookAnimationOption;
+  hookKicker?: string;
+  hookSource?: string;
+  hookHighlightLine?: HookHighlightLineOption;
+  hookVisualPreset?: HookVisualPresetOption;
+  hookVisualColor?: string;
+  enableHookReorder?: boolean;
+  hookTransition?: HookTransitionOption;
+  hookTransitionDuration?: number;
+  videoMotion?: VideoMotionOption;
+  videoFilter?: VideoFilterOption;
+  videoFilterIntensity?: number;
   selectedClips: ViralClip[];
   // Background Music
   bgmEnabled?: boolean;
@@ -161,6 +285,12 @@ export interface RenderSettings {
   watermarkOpacity?: number; // 10 to 100%
   watermarkX?: number; // 0 to 100%
   watermarkY?: number; // 0 to 100%
+  // End-Card CTA Poster (Clipper Outro)
+  ctaEnabled?: boolean;
+  ctaPosterFilePath?: string;
+  ctaPosterUrl?: string;
+  ctaDuration?: number; // seconds (1 - 6s)
+  ctaText?: string;
   // Hardware Acceleration / Video Encoder
   hardwareAccel?: HardwareAccelOption;
   // Multi-Segment Merged Highlight Video

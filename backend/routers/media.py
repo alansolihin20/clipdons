@@ -10,10 +10,13 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, Response, Upl
 from fastapi.responses import FileResponse, StreamingResponse
 
 from backend.config import (
+    ASSETS_DIR,
     EXPORTS_DIR,
     TEMP_DIR,
     UPLOADS_DIR,
     FONTS_DIR,
+    USER_FONTS_DIR,
+    detect_dynamic_camera_keyframes,
     detect_speaker_face_box,
     extract_clip_frame,
     get_video_file_metadata,
@@ -35,7 +38,7 @@ def _is_safe_path(target_path: Path) -> bool:
     """Ensures the resolved file path is strictly located within allowed media directories."""
     try:
         resolved = target_path.resolve()
-        allowed_roots = [UPLOADS_DIR.resolve(), TEMP_DIR.resolve(), EXPORTS_DIR.resolve(), FONTS_DIR.resolve()]
+        allowed_roots = [UPLOADS_DIR.resolve(), TEMP_DIR.resolve(), EXPORTS_DIR.resolve(), FONTS_DIR.resolve(), USER_FONTS_DIR.resolve()]
         return any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots)
     except Exception:
         return False
@@ -137,34 +140,49 @@ async def upload_video(
 def _find_video_file_on_disk(file_name: str) -> Optional[Path]:
     import urllib.parse
     clean_name = urllib.parse.unquote(os.path.basename(file_name.split("?")[0])).strip()
-    
+    if not clean_name or clean_name.startswith("."):
+        return None
+
     # Check direct paths
     for base in [UPLOADS_DIR, TEMP_DIR, EXPORTS_DIR]:
         candidate = base / clean_name
         if candidate.exists() and candidate.is_file() and _is_safe_path(candidate):
             return candidate
 
-    # Search directory listings without regex/glob pitfalls
+    # Search directory listings without regex/glob pitfalls (skip macOS AppleDouble dotfiles & temp clip caches)
     all_files: list[Path] = []
     for d in [UPLOADS_DIR, TEMP_DIR, EXPORTS_DIR]:
         if d.exists():
-            all_files.extend([f for f in d.iterdir() if f.is_file() and _is_safe_path(f)])
-
-    # Prioritize real video files over raw audio / temp clips
-    video_exts = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
-    all_files.sort(key=lambda f: (0 if f.suffix.lower() in video_exts else 1, -f.stat().st_size if f.exists() else 0))
+            all_files.extend([
+                f for f in d.iterdir()
+                if f.is_file()
+                and not f.name.startswith(".")
+                and not f.name.startswith("sub_cache_")
+                and not f.name.startswith("sub_prev_")
+                and not f.name.startswith("slice_")
+                and "_clip_" not in f.name
+                and _is_safe_path(f)
+            ])
 
     clean_lower = clean_name.lower()
-    
-    # 1. Exact case-insensitive match
-    for f in all_files:
-        if f.name.lower() == clean_lower:
-            return f
-
-    # 2. Match without extension
     stem_lower = os.path.splitext(clean_lower)[0]
+
+    # Prioritize real video files, but also include audio-only cache files generated from YouTube
+    # (for example yt_audio_*.m4a or yt_audio_*.wav). Render may reference these by a generated
+    # /api/video/<stem> name even when the original on-disk extension differs.
+    video_exts = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
+    audio_exts = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"}
+    media_exts = video_exts | audio_exts
+    all_files.sort(key=lambda f: (
+        0 if f.suffix.lower() in video_exts else (1 if f.suffix.lower() in audio_exts else 2),
+        -f.stat().st_size if f.exists() else 0,
+    ))
+
+    # 1. Exact case-insensitive match or stem match across both video and audio files
     for f in all_files:
-        if f.stem.lower() == stem_lower or f.stem.lower() == clean_lower:
+        if f.suffix.lower() not in media_exts:
+            continue
+        if f.name.lower() == clean_lower or f.stem.lower() == stem_lower or f.stem.lower() == clean_lower:
             return f
 
     # 3. Match Google Drive or Upload ID substring
@@ -351,21 +369,20 @@ async def upload_hook_sfx(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/api/upload-watermark")
-async def upload_watermark(file: UploadFile = File(...)):
+async def _save_brand_image_upload(file: UploadFile, prefix: str, url_prefix: str) -> dict:
+    """Shared handler to validate and persist uploaded watermark or CTA poster images."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
     ext = os.path.splitext(file.filename)[1].lower()
     allowed = [".png", ".jpg", ".jpeg", ".webp", ".svg"]
     if ext not in allowed:
         raise HTTPException(status_code=400, detail=f"Unsupported image format. Allowed: {', '.join(allowed)}")
-    #fix watermark image upload error
+
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     clean_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', file.filename)
-    unique_name = f"wm_{uuid.uuid4().hex[:8]}_{clean_name}"
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    unique_name = f"{prefix}_{uuid.uuid4().hex[:8]}_{clean_name}"
     save_path = UPLOADS_DIR / unique_name
-    
+
     try:
         bytes_written = await _save_uploaded_file_chunked(file, save_path, MAX_IMAGE_UPLOAD_BYTES)
         return {
@@ -373,27 +390,99 @@ async def upload_watermark(file: UploadFile = File(...)):
             "filename": file.filename,
             "saved_name": unique_name,
             "file_path": str(save_path),
-            "url": f"/api/watermark/{unique_name}",
+            "url": f"{url_prefix}/{unique_name}",
             "size_bytes": bytes_written
         }
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Failed to upload watermark: {e}")
+        logger.error(f"Failed to upload {prefix} image: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _serve_brand_image_file(file_name: str, not_found_label: str) -> FileResponse:
+    clean_name = os.path.basename(file_name)
+    file_path = UPLOADS_DIR / clean_name
+    if not file_path.exists() or not _is_safe_path(file_path):
+        raise HTTPException(status_code=404, detail=not_found_label)
+    media_type = (
+        "image/svg+xml" if clean_name.lower().endswith(".svg")
+        else "image/png" if clean_name.lower().endswith(".png")
+        else "image/jpeg" if (clean_name.lower().endswith(".jpg") or clean_name.lower().endswith(".jpeg"))
+        else "image/webp"
+    )
+    return FileResponse(file_path, media_type=media_type, filename=clean_name)
+
+
+@router.post("/api/upload-watermark")
+async def upload_watermark(file: UploadFile = File(...)):
+    return await _save_brand_image_upload(file, "wm", "/api/watermark")
 
 
 @router.get("/api/watermark/{file_name}")
 def get_watermark_file(file_name: str):
     clean_name = os.path.basename(file_name)
+    if clean_name in ("donsclips_logo.png", "donsclips-logo.png"):
+        assets_path = ASSETS_DIR / "donsclips_logo.png"
+        if assets_path.exists():
+            return FileResponse(assets_path, media_type="image/png", filename="donsclips_logo.png")
+    return _serve_brand_image_file(file_name, "Watermark file not found")
+
+
+@router.post("/api/upload-cta-poster")
+async def upload_cta_poster(file: UploadFile = File(...)):
+    """Uploads an end-card CTA poster image (.png, .jpg, .webp) appended at the end of rendered clips."""
+    return await _save_brand_image_upload(file, "cta", "/api/cta-poster")
+
+
+@router.get("/api/cta-poster/{file_name}")
+def get_cta_poster_file(file_name: str):
+    return _serve_brand_image_file(file_name, "CTA poster file not found")
+
+
+@router.post("/api/upload-broll")
+async def upload_broll_video(file: UploadFile = File(...)):
+    """Uploads a gameplay / B-Roll background video (.mp4, .mov, .webm) for viral split-screen mode."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No file provided")
+    ext = os.path.splitext(file.filename)[1].lower()
+    allowed = [".mp4", ".mov", ".m4v", ".webm", ".mkv"]
+    if ext not in allowed:
+        raise HTTPException(status_code=400, detail=f"Unsupported video format. Allowed: {', '.join(allowed)}")
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    clean_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', file.filename)
+    unique_name = f"broll_{uuid.uuid4().hex[:8]}_{clean_name}"
+    save_path = UPLOADS_DIR / unique_name
+
+    try:
+        bytes_written = await _save_uploaded_file_chunked(file, save_path, MAX_VIDEO_UPLOAD_BYTES)
+        return {
+            "success": True,
+            "filename": file.filename,
+            "saved_name": unique_name,
+            "file_path": str(save_path),
+            "url": f"/api/broll/{unique_name}",
+            "size_bytes": bytes_written
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to upload B-Roll video: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/api/broll/{file_name}")
+def get_broll_file(file_name: str):
+    clean_name = os.path.basename(file_name)
     file_path = UPLOADS_DIR / clean_name
     if not file_path.exists() or not _is_safe_path(file_path):
-        raise HTTPException(status_code=404, detail="Watermark file not found")
+        raise HTTPException(status_code=404, detail="B-roll file not found")
     media_type = (
-        "image/svg+xml" if clean_name.endswith(".svg")
-        else "image/png" if clean_name.endswith(".png")
-        else "image/jpeg" if (clean_name.endswith(".jpg") or clean_name.endswith(".jpeg"))
-        else "image/webp"
+        "video/mp4" if clean_name.endswith(".mp4")
+        else "video/quicktime" if clean_name.endswith(".mov")
+        else "video/webm" if clean_name.endswith(".webm")
+        else "application/octet-stream"
     )
     return FileResponse(file_path, media_type=media_type, filename=clean_name)
 
@@ -460,7 +549,7 @@ async def detect_face(
         safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', video_id)
         local_candidates = list(TEMP_DIR.glob(f"*{safe_id}*.mp4")) + list(EXPORTS_DIR.glob(f"*{safe_id}*.mp4"))
         for candidate in local_candidates:
-            if candidate.exists() and candidate.stat().st_size > 10000 and "slice_" not in candidate.name and is_valid_mp4(candidate):
+            if candidate.exists() and not candidate.name.startswith(".") and candidate.stat().st_size > 10000 and "slice_" not in candidate.name and is_valid_mp4(candidate):
                 box = await asyncio.to_thread(
                     detect_speaker_face_box,
                     str(candidate),
@@ -473,6 +562,93 @@ async def detect_face(
         logger.warning(f"Face detection API error: {e}")
 
     return default_res
+
+
+@router.get("/api/auto-camera-cuts")
+async def get_auto_camera_cuts(
+    video_id: str,
+    start_time: float = 0.0,
+    end_time: Optional[float] = None,
+    video_url: Optional[str] = None,
+    cookies: Optional[str] = None,
+    streamer_preset: Optional[str] = "none",
+):
+    """
+    Detects active speaker camera switches across a clip range and returns framing keyframes
+    ([{'time': float, 'pan_x': float}, ...]) for timeline editing and dynamic spotlighting.
+    """
+    is_streamer = (streamer_preset or "none") in ["split_top_cam", "pip_corner"]
+    if is_streamer:
+        return {"keyframes": [], "source": "streamer_preset"}
+
+    safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', video_id)
+    local_candidates = (
+        list(TEMP_DIR.glob(f"*{safe_id}*.mp4"))
+        + list(UPLOADS_DIR.glob(f"*{safe_id}*.*"))
+        + list(EXPORTS_DIR.glob(f"*{safe_id}*.mp4"))
+    )
+    local_video_path: Optional[str] = None
+    for candidate in local_candidates:
+        if (
+            candidate.exists()
+            and not candidate.name.startswith(".")
+            and candidate.stat().st_size > 10000
+            and "slice_" not in candidate.name
+            and is_valid_mp4(candidate)
+        ):
+            local_video_path = str(candidate)
+            break
+
+    if local_video_path:
+        keyframes = await asyncio.to_thread(
+            detect_dynamic_camera_keyframes,
+            local_video_path,
+            "auto",
+            streamer_preset or "none",
+            max(0.0, float(start_time or 0.0)),
+            end_time,
+        )
+        if keyframes:
+            return {"keyframes": keyframes, "source": "local_video"}
+
+    # Fallback when full local video is not cached yet (e.g., streaming YouTube preview):
+    # sample sparse clip frames evenly across [start_time, end_time] via extract_clip_frame.
+    seg_start = max(0.0, float(start_time or 0.0))
+    seg_end = float(end_time) if (end_time is not None and float(end_time) > seg_start) else (seg_start + 30.0)
+    seg_dur = max(1.0, seg_end - seg_start)
+    num_samples = min(8, max(3, int(seg_dur // 4) + 1))
+    keyframes = []
+    for idx in range(num_samples):
+        t_rel = (seg_dur * idx) / max(1, num_samples - 1) if num_samples > 1 else 0.0
+        if t_rel >= seg_dur - 0.3 and idx > 0:
+            break
+        t_abs = seg_start + t_rel
+        try:
+            frame_path = await asyncio.to_thread(
+                extract_clip_frame,
+                video_url or "",
+                video_id,
+                t_abs,
+                cookies,
+            )
+            if frame_path and os.path.exists(frame_path):
+                box = await asyncio.to_thread(
+                    detect_speaker_face_box,
+                    frame_path,
+                    "auto",
+                    streamer_preset or "none",
+                )
+                cx = float(box.get("cx", 0.5))
+                if 0.45 <= cx <= 0.55:
+                    cx = 0.50
+                cx = max(0.22, min(0.78, cx))
+                pan_x = round(max(0.0, min(100.0, ((cx - 0.158) / 0.684) * 100.0)), 1)
+                if not keyframes or (abs(pan_x - keyframes[-1]["pan_x"]) >= 12.0 and (t_rel - keyframes[-1]["time"]) >= 1.5):
+                    keyframes.append({"time": round(t_rel, 2), "pan_x": pan_x})
+        except Exception:
+            continue
+
+    return {"keyframes": keyframes, "source": "sampled_frames" if keyframes else "none"}
 
 
 @router.post("/api/upload-font")
@@ -494,7 +670,7 @@ async def upload_font(file: UploadFile = File(...)):
         clean_stem = f"CustomFont_{uuid.uuid4().hex[:6]}"
     
     saved_filename = f"{clean_stem}{ext}"
-    save_path = FONTS_DIR / saved_filename
+    save_path = USER_FONTS_DIR / saved_filename
 
     try:
         bytes_written = await _save_uploaded_file_chunked(file, save_path, MAX_FONT_UPLOAD_BYTES)
@@ -540,6 +716,12 @@ def list_available_fonts():
         "Anton",
         "Poppins",
         "Arial Black",
+        "Luckiest Guy",
+        "Oswald",
+        "Rubik",
+        "Kanit",
+        "Changa One",
+        "Comic Neue",
     ]
     fonts_map = {}
     for name in default_builtin:
@@ -550,9 +732,12 @@ def list_available_fonts():
             "url": None
         }
 
-    # Discover fonts on disk
-    if FONTS_DIR.exists():
-        for f in FONTS_DIR.iterdir():
+    # Discover fonts on disk (both bundled fonts and writable user fonts)
+    font_dirs = [FONTS_DIR] if USER_FONTS_DIR.resolve() == FONTS_DIR.resolve() else [FONTS_DIR, USER_FONTS_DIR]
+    for fdir in font_dirs:
+        if not fdir.exists():
+            continue
+        for f in fdir.iterdir():
             if not f.is_file():
                 continue
             ext = f.suffix.lower()
@@ -590,7 +775,8 @@ def get_font_file(file_name: str):
     Serves font binary with correct MIME type for frontend FontFace and CSS loading.
     """
     clean_name = os.path.basename(file_name)
-    file_path = FONTS_DIR / clean_name
+    user_candidate = USER_FONTS_DIR / clean_name
+    file_path = user_candidate if user_candidate.exists() else (FONTS_DIR / clean_name)
     if not file_path.exists() or not _is_safe_path(file_path):
         raise HTTPException(status_code=404, detail="Font file not found")
 

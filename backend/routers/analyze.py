@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -29,8 +29,7 @@ from backend.schemas.analyze import (
     FootballPlanRequest,
 )
 from backend.services.ai_service import (
-    KNOWN_FLASH_MODELS,
-    get_flash_models_for_key,
+    get_resilient_gemini_fallback_models,
     list_available_gemini_models,
 )
 from backend.services.gdrive_service import (
@@ -60,6 +59,128 @@ from backend.utils.text import (
 )
 
 
+_INCOMPLETE_TRAILING_WORDS = {
+    "dan", "tapi", "tetapi", "karena", "sebab", "sehingga", "yang", "untuk", "atau",
+    "kalau", "jika", "jadi", "lalu", "kemudian", "yaitu", "yakni", "seperti", "bahwa",
+    "agar", "supaya", "ketika", "saat", "dengan", "dari", "di", "ke",
+    "and", "but", "or", "so", "because", "that", "which", "who", "if", "when",
+    "while", "then", "to", "for", "with", "of", "in", "on", "as",
+}
+
+
+def _snap_clip_bounds_to_complete_sentences(
+    start: float,
+    end: float,
+    transcript_lines: List[Dict[str, Any]],
+    video_duration: float,
+    hard_max_dur: float = 125.0,
+) -> tuple[float, float]:
+    """
+    Adjusts AI clip start/end strictly to complete spoken thoughts:
+    1. Steps `start` backward slightly so opening context is never truncated mid-sentence.
+    2. Advances `end` until the punchline / conclusion closes a full sentence (within hard_max_dur).
+    """
+    s = max(0.0, float(start))
+    e = max(s + 5.0, float(end))
+    if not transcript_lines:
+        return s, (min(video_duration, e) if video_duration > 0 else e)
+
+    n = len(transcript_lines)
+    # Locate first overlapping line index for start
+    start_idx = 0
+    for i, line in enumerate(transcript_lines):
+        if float(line.get("end", 0.0)) > s + 0.1:
+            start_idx = i
+            break
+
+    # Walk backward if `start` cut mid-sentence or immediately after a non-terminated line
+    back_floor = max(0.0, s - 10.0)
+    while start_idx > 0:
+        cur_line = transcript_lines[start_idx]
+        cur_start = float(cur_line.get("start", 0.0))
+        prev_line = transcript_lines[start_idx - 1]
+        prev_text = str(prev_line.get("text", "")).strip()
+        prev_end = float(prev_line.get("end", 0.0))
+        prev_start = float(prev_line.get("start", 0.0))
+        gap = max(0.0, cur_start - prev_end)
+        prev_closed = prev_text.endswith((".", "?", "!"))
+        if prev_start < back_floor:
+            break
+        # Pull back only when the previous line clearly continues into cur_line (or we landed inside cur_line)
+        if not prev_closed and gap < 0.65:
+            start_idx -= 1
+            continue
+        break
+
+    snapped_start = max(0.0, float(transcript_lines[start_idx].get("start", s)) - 0.18)
+    # Keep at most 12s before original start even after padding
+    if s - snapped_start > 12.0:
+        snapped_start = max(0.0, float(transcript_lines[start_idx].get("start", s)))
+
+    # Locate last overlapping line index for end
+    end_idx = start_idx
+    for i in range(start_idx, n):
+        if float(transcript_lines[i].get("start", 0.0)) < e:
+            end_idx = i
+        else:
+            break
+
+    max_allowed_end = snapped_start + hard_max_dur
+    if video_duration > 0:
+        max_allowed_end = min(video_duration, max_allowed_end)
+
+    forward_ceil = min(max_allowed_end, e + 16.0)
+    while end_idx < n:
+        cur_text = str(transcript_lines[end_idx].get("text", "")).strip()
+        cur_end = float(transcript_lines[end_idx].get("end", e))
+        last_word = re.sub(r"[^0-9A-Za-zÀ-ÿ]", "", cur_text.split()[-1]).lower() if cur_text.split() else ""
+        is_closed = cur_text.endswith((".", "?", "!")) and (last_word not in _INCOMPLETE_TRAILING_WORDS)
+        if is_closed and cur_end >= e - 0.35:
+            break
+        if end_idx + 1 >= n:
+            break
+        next_line = transcript_lines[end_idx + 1]
+        next_start = float(next_line.get("start", cur_end))
+        next_end = float(next_line.get("end", cur_end))
+        gap = max(0.0, next_start - cur_end)
+        if gap >= 0.85 or next_end > forward_ceil:
+            break
+        end_idx += 1
+
+    snapped_end = float(transcript_lines[end_idx].get("end", e)) + 0.25
+    if video_duration > 0:
+        snapped_end = min(video_duration, snapped_end)
+    if snapped_end - snapped_start > hard_max_dur:
+        snapped_end = snapped_start + hard_max_dur
+
+    return round(snapped_start, 2), round(max(snapped_start + 5.0, snapped_end), 2)
+
+
+def _coerce_seconds(val: Any) -> Optional[float]:
+    """Converts float seconds or 'MM:SS' / 'HH:MM:SS' strings safely into float seconds."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            nums = [float(p) for p in parts]
+            if len(nums) == 2:
+                return nums[0] * 60.0 + nums[1]
+            if len(nums) == 3:
+                return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        except Exception:
+            return None
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
 def _format_parsed_dict(data: dict, channel: str, lang_code: str) -> dict:
     raw_clips = data.get("clips") or []
     formatted_clips = []
@@ -68,16 +189,91 @@ def _format_parsed_dict(data: dict, channel: str, lang_code: str) -> dict:
             continue
         title = sanitize_first_person_title(str(c.get('title', '')), channel, lang=lang_code)
         title_sug = sanitize_first_person_title(str(c.get('title_suggestion', '')), channel, lang=lang_code)
+
+        start_s = _coerce_seconds(c.get('start_time')) or 0.0
+        end_s = _coerce_seconds(c.get('end_time')) or 0.0
+        hook_s = _coerce_seconds(c.get('hook_time'))
+        hr_start = _coerce_seconds(c.get('hook_reorder_start'))
+        hr_end = _coerce_seconds(c.get('hook_reorder_end'))
+        # Validate climax reorder segment cleanly (must sit >= 5.5s inside clip and span 1.5s..5.0s)
+        if hr_start is not None and hr_end is not None and end_s > start_s:
+            hr_dur = hr_end - hr_start
+            if not (1.5 <= hr_dur <= 5.0 and hr_start >= start_s + 5.5 and hr_end <= end_s + 1.0):
+                hr_start = None
+                hr_end = None
+        else:
+            hr_start = None
+            hr_end = None
+
+        raw_hooks = c.get('hook_variations')
+        hooks = []
+        if isinstance(raw_hooks, list):
+            hooks = [str(h).strip() for h in raw_hooks if str(h).strip()]
+
+        if len(hooks) < 3:
+            raw_title = title or str(c.get('title', ''))
+            quotes = c.get('key_quotes') if isinstance(c.get('key_quotes'), list) else []
+            quote_lead = quotes[0] if quotes else raw_title
+            clean_lead = quote_lead[:60].strip()
+            if lang_code in ('id', 'in'):
+                hooks = [
+                    f"Kenapa justru titik ini yang bikin segalanya berubah? {raw_title}",
+                    f"Jangan lewatkan fakta di akhir tentang {raw_title}!",
+                    f"Awalnya terlihat biasa, tapi ternyata: \"{clean_lead}\""
+                ]
+            else:
+                hooks = [
+                    f"Why does this one turning point change everything? {raw_title}",
+                    f"Wait until the final 10 seconds about {raw_title}!",
+                    f"What looked ordinary turns into a twist: \"{clean_lead}\""
+                ]
+
+        story_stages = []
+        raw_story = c.get('story_structure') or c.get('struktur_klip')
+        if isinstance(raw_story, list):
+            for idx_s, st_item in enumerate(raw_story):
+                if not isinstance(st_item, dict):
+                    continue
+                st_a = _coerce_seconds(st_item.get('start_time'))
+                st_b = _coerce_seconds(st_item.get('end_time'))
+                if st_a is None:
+                    st_a = start_s
+                if st_b is None or st_b <= st_a:
+                    st_b = min(end_s, st_a + 5.0) if end_s > st_a else st_a + 3.0
+                story_stages.append({
+                    "order": int(st_item.get('order') or st_item.get('urutan') or (idx_s + 1)),
+                    "role": str(st_item.get('role') or st_item.get('peran') or f"Part {idx_s + 1}"),
+                    "start_time": float(st_a),
+                    "end_time": float(st_b),
+                    "transcript_excerpt": str(st_item.get('transcript_excerpt') or st_item.get('teks_transkrip') or ''),
+                })
+
+        visual_dirs = []
+        raw_vis = c.get('visual_instructions') or c.get('instruksi_visual_ai')
+        if isinstance(raw_vis, list):
+            for v_item in raw_vis:
+                if not isinstance(v_item, dict):
+                    continue
+                v_ts = str(v_item.get('relative_timestamp') or v_item.get('timestamp_relatif') or '').strip()
+                v_act = str(v_item.get('action') or v_item.get('aksi') or '').strip()
+                if v_ts or v_act:
+                    visual_dirs.append({"relative_timestamp": v_ts or "00:00", "action": v_act})
+
         formatted_clips.append({
             "title": title,
-            "start_time": float(c.get('start_time', 0.0) or 0.0),
-            "end_time": float(c.get('end_time', 0.0) or 0.0),
-            "hook_time": float(c.get('hook_time')) if c.get('hook_time') is not None else None,
+            "start_time": float(start_s),
+            "end_time": float(end_s),
+            "hook_time": float(hook_s) if hook_s is not None else None,
+            "hook_reorder_start": float(hr_start) if hr_start is not None else None,
+            "hook_reorder_end": float(hr_end) if hr_end is not None else None,
             "virality_score": int(c.get('virality_score', 0) or 0),
             "key_quotes": c.get('key_quotes') if isinstance(c.get('key_quotes'), list) else [],
             "title_suggestion": title_sug,
             "caption_suggestion": str(c.get('caption_suggestion', '') or ''),
             "hashtag_suggestion": str(c.get('hashtag_suggestion', '') or ''),
+            "hook_variations": hooks,
+            "story_structure": story_stages,
+            "visual_instructions": visual_dirs,
         })
     return {
         "summary": str(data.get("summary", "") or ""),
@@ -1080,26 +1276,39 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
             eng = f"|{line['engagement']:.2f}" if heatmap and line['engagement'] > 0 else ""
             transcript_dump.append(f"{line['start']:.1f}|{line['end']:.1f}{eng} {line['text']}")
 
-        MAX_LINES = 3500 if is_long_video else 2000
+        MAX_LINES = 6000 if is_long_video else 2500
         if len(transcript_dump) > MAX_LINES:
-            logger.warning(f"Transcript {len(transcript_dump)} lines — truncating to {MAX_LINES}.")
-            transcript_dump = transcript_dump[:MAX_LINES]
+            logger.warning(f"Transcript {len(transcript_dump)} lines — smart-sampling across full duration to preserve late highlights.")
+            step = len(transcript_dump) / float(MAX_LINES)
+            transcript_dump = [transcript_dump[int(i * step)] for i in range(MAX_LINES)]
 
         transcript_text = "\n".join(transcript_dump)
 
-        is_auto_duration = str(request.duration).lower() == "auto"
-        if is_auto_duration:
-            dur_range = "Auto dynamic length (~15s to ~90s max)"
+        req_dur_lower = str(request.duration).lower()
+        is_auto_duration = req_dur_lower == "auto"
+        is_long_story_duration = req_dur_lower in ("60plus", "90s", ">60s")
+        if is_long_story_duration:
+            dur_range = "60-110s (> 60s full storytelling arcs)"
             duration_instruction = (
-                "DYNAMIC AUTO CLIP DURATION GUIDELINES:\n"
-                "- Intelligently adjust the duration of each individual clip based on its natural narrative flow and context so that NO CONTEXT, setup, premise, punchline, or explanation is cut off mid-thought.\n"
-                "- Generate variant clip durations naturally: ranging flexibly from approximately 15 seconds up to around 90 seconds (1 minute 30 seconds maximum). Do NOT force all clips to be the same length (some can be ~20-30s, some ~40-60s, and deeper discussions or complex stories can be up to around 90s).\n"
-                "- Strict maximum constraint: No clip should ever exceed 90 seconds (1 minute 30 seconds). Always ensure clips begin and end cleanly at complete sentence boundaries without mid-word or mid-sentence cuts."
+                "EXTENDED >60s COMPLETE STORYTELLING GUIDELINES:\n"
+                "- Select deep, high-retention narrative or debate arcs that naturally run ABOVE 60 seconds (typically 60s to 110s, up to 120s maximum).\n"
+                "- NEVER chop an explanation, argument, or twist early just to stay under 60s — keep the full setup, rising conflict, and payoff intact."
+            )
+        elif is_auto_duration:
+            dur_range = "Auto complete story arcs (~20s to ~90s+, max 120s)"
+            duration_instruction = (
+                "DYNAMIC AUTO CLIP DURATION & COMPLETE STORY GUIDELINES:\n"
+                "- Intelligently adapt duration to the speaker's TRUE complete thought (typically 20-75s, extending cleanly to 60-110s when a complete explanation or story requires >60s).\n"
+                "- NEVER chop mid-sentence, mid-story, or mid-punchline. Retaining full narrative context from opening question/setup through the final closing sentence ALWAYS takes priority over hitting a short arbitrary duration.\n"
+                "- Soft maximum: ~120 seconds (2 minutes). Every clip MUST begin and end strictly at complete sentence boundaries."
             )
         else:
-            dur_target = {"15s": "10-20s", "30s": "20-40s", "60s": "45-75s"}.get(request.duration, "20-40s")
+            dur_target = {"15s": "12-24s", "30s": "25-45s", "60s": "48-75s"}.get(request.duration, "25-45s")
             dur_range = dur_target
-            duration_instruction = f"Target clip length: {dur_target}. Keep clips tightly focused around this duration."
+            duration_instruction = (
+                f"Target clip length: {dur_target}. "
+                f"Slightly extending past {dur_target} is ALWAYS preferable to cutting a sentence or punchline incomplete."
+            )
 
         heatmap_note = (
             "Columns: start|end|audience_interest(0-1). Prioritise high-interest peaks."
@@ -1107,8 +1316,18 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
             "No audience interest data. Use content hooks, energy, and story arcs."
         )
         focus_instruction = ""
+        if request.analysis_mode == 'gaming':
+            focus_instruction += (
+                "CRITICAL GAMING STREAMER HIGHLIGHT FOCUS:\n"
+                "- This video is a GAMING or LIVESTREAM clip.\n"
+                "- Aggressively prioritize high-energy, viral streamer moments:\n"
+                "  1. Streamer intense reactions, screams, jumpscares, rage quits, laughing fits, and dramatic outbursts.\n"
+                "  2. Clutch plays, epic kills, boss fights, unbelievable wins, or funny fails/glitches.\n"
+                "  3. Memorable streamer banter with chat, funny sound effects, or unexpected game plot twists.\n"
+                "- STRICTLY AVOID boring menu navigation, silent pauses, long loading screens, or monotonous grinding.\n\n"
+            )
         if request.custom_prompt and request.custom_prompt.strip():
-            focus_instruction = (
+            focus_instruction += (
                 f"CRITICAL USER SEARCH FOCUS:\n"
                 f"The user specifically wants you to find clips matching the following query/theme: \"{request.custom_prompt.strip()}\".\n"
                 f"Prioritize and tailor your selection of viral clips to fit this request, while still ensuring they make good standalone clips.\n"
@@ -1118,8 +1337,22 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
         channel_context = f"- Channel / Host / Creator: {channel}\n" if channel else ""
 
         prompt = (
-            f"You are an expert viral video clip editor finding top clip candidates for TikTok, Instagram Reels, and YouTube Shorts.\n"
-            f"Analyze this YouTube video transcript and find {clip_range} high-performing, standalone clip candidates.\n\n"
+            f"You are a world-class Short-Form Video Editor and Viral Retention Strategist for TikTok, Instagram Reels, and YouTube Shorts.\n"
+            f"Analyze this long-form transcript with timestamps and extract {clip_range} HIGHEST-RETENTION standalone viral clips.\n\n"
+            f"MANDATORY SELECTION & RETENTION RULES (MUST FOLLOW STRICTLY):\n"
+            f"1. **COMPLETE STORY ARC FROM START TO FINISH (ZERO MID-CUTS)**: Focus strictly on moments with a COMPLETE narrative arc. NEVER start or end mid-sentence, mid-story, or mid-punchline:\n"
+            f"   - **`start_time` RULE**: MUST step back slightly before the opening sentence/topic context begins so viewers immediately understand the conversation's background without confusion (still avoiding boring greetings like 'halo guys').\n"
+            f"   - **`end_time` RULE**: MUST wait until the core point, conclusion, or punchline finishes completely and closes the sentence cleanly — NEVER leave a clip floating, hanging without resolution, or jumping awkwardly.\n"
+            f"   - If the natural complete dialogue runs **20-75s (or >60s up to ~110s)**, preserve the ENTIRE complete story rather than chopping mid-way.\n"
+            f"2. **CAUSE & CONFLICT STORY ARC ('A -> BUT B -> THEREFORE C')**: Hunt specifically for segments containing a clear 3-5s opening hook + tension/causality arc: Situation A happens, **BUT** problem/twist B emerges, **THEREFORE** outcome C happens.\n"
+            f"3. **OPEN LOOP (CURIOSITY GAP) TO FINAL 10 SECONDS**: Structure every clip so the beginning opens an unanswered question in the viewer's mind, and the core answer, punchline, or resolution lands cleanly inside the LAST ~10 seconds before `end_time`.\n"
+            f"4. **CLIMAX 3-SECOND RE-ORDER (`hook_reorder_start` & `hook_reorder_end`)**: If the most shocking, emotional, or unexpected climax quote sits in the MIDDLE or END of the segment (at least 6 seconds after `start_time`), set `hook_reorder_start` and `hook_reorder_end` to that exact ~2.5s–4.0s climax quote so ClipDons can automatically splice that punchy climax into the FIRST 3 seconds as a retention hook before returning cleanly to `start_time` -> `end_time`! Leave them null ONLY if the opening of `start_time` itself is already the strongest shock/hook.\n"
+            f"5. **VIRAL PACKAGING & TIMING**:\n"
+            f"   - `title` & `title_suggestion`: STRICTLY MAX 5 WORDS of curiosity-sparking on-screen hook text meant to appear during the first 5 seconds (e.g. 'Rahasia Gagalnya Kebiasaan Lama Ini'). Never generic labels.\n"
+            f"   - `caption_suggestion`: Concise, natural, human-sounding caption WITHOUT cringy clickbait/salesy hype words, ending with ONE compelling dilemma question to trigger viewer comments.\n"
+            f"   - `hashtag_suggestion`: 5–8 clean lowercase hashtags mixing broad discovery + exact topic niche.\n"
+            f"   - `story_structure`: Provide 3 stages in order (`1`: Hook (Klimaks/Pancingan), `2`: Konteks & Konflik (Alur Tetapi/Oleh Karena Itu), `3`: Resolusi / Jawaban Akhir) with exact seconds matching this arc.\n"
+            f"   - `visual_instructions`: Provide at least 2 concrete visual cues (e.g., `00:00 - 00:05`: Display 5-word on-screen hook title + subtle 105% slow zoom; `00:15`: Pattern-interrupt frame switch or B-roll cut).\n\n"
             f"VIDEO CONTEXT:\n"
             f"- Video Title: {title}\n"
             f"{channel_context}"
@@ -1143,6 +1376,7 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
             f"   - `title_suggestion`: Alternative title in {lang_name.upper()}.\n"
             f"   - `caption_suggestion`: Engaging social caption in {lang_name.upper()}.\n"
             f"   - `hashtag_suggestion`: Relevant hashtags in {lang_name.upper()}.\n"
+            f"   - `hook_variations`: Exactly 3 punchy opening hooks (under 12 words each) in {lang_name.upper()} (1. Curiosity, 2. Bold/Controversial, 3. Storytelling) to hook viewer retention in first 3 seconds.\n"
             f"   - `key_quotes`: MUST be verbatim spoken quotes directly from the transcript in {lang_name.upper()}.\n"
             f"================================================================================\n\n"
             f"{duration_instruction}\n\n"
@@ -1161,10 +1395,10 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
             f"Return clips sorted by virality_score desc."
         )
 
-        requested_model = (request.model or 'gemini-3.8-flash').strip()
+        requested_model = (request.model or 'gemini-2.5-flash').strip()
         if request.provider == 'gemini' and any(dep in requested_model.lower() for dep in ['gemini-1.0', 'gemini-pro-vision']):
             logger.info(f"Requested model '{requested_model}' is outdated. Upgrading to gemini-2.5-flash.")
-            requested_model = 'gemini-3.8-flash'
+            requested_model = 'gemini-2.5-flash'
 
         yield _sse({
             "step": 4,
@@ -1193,46 +1427,38 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                 yield _sse({'error': str(exc), 'status': exc.status})
                 return
         else:
-            # ── Step 4: Gemini API call with dynamic Flash fallback models and retry ───────────
+            # ── Step 4: Gemini API call with multi-pool fallback (Flash -> Flash-Lite -> Pro) ──
             client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=120000))
 
-            # Discover all available Flash models for the user's API key
-            discovered_flash = await asyncio.to_thread(get_flash_models_for_key, client)
-
-            # Build models_to_try (capped at top 4 to prevent prolonged delays):
-            models_to_try = [requested_model]
-            for fm in discovered_flash:
-                if fm not in models_to_try:
-                    models_to_try.append(fm)
-            for km in KNOWN_FLASH_MODELS:
-                if km not in models_to_try:
-                    models_to_try.append(km)
-
-            models_to_try = models_to_try[:4]
-            logger.info(f"Flash fallback chain prepared: {models_to_try}")
+            # Discover all available Flash, Flash-Lite, and Pro models for the user's API key
+            models_to_try = await asyncio.to_thread(get_resilient_gemini_fallback_models, client, requested_model)
+            logger.info(f"Multi-pool Gemini fallback chain prepared: {models_to_try}")
 
             response = None
             last_error = None
             encountered_quota_error = None
+            encountered_auth_error = None
             analysis_data = None
             successful_model = None
 
             for idx, model_name in enumerate(models_to_try):
                 next_model_hint = models_to_try[idx + 1] if idx + 1 < len(models_to_try) else None
-                MAX_RETRIES = 3  # retries only for transient 503/500 overload errors
-                MODEL_TIMEOUT_SEC = 120.0  # 120s best-practice timeout for comprehensive video analysis
+                # Fast-switch immediately on 503 if another capacity pool is waiting next; retry once on final pool
+                max_attempts = 1 if next_model_hint is not None else 2
+                MODEL_TIMEOUT_SEC = 120.0
+                model_max_tokens = 8192 if any(v in model_name.lower() for v in ('2.0-flash', '1.5-')) else 65536
 
-                for attempt in range(MAX_RETRIES):
+                for attempt in range(max_attempts):
                     if attempt > 0:
-                        wait = 3 * attempt  # 3s, 6s backoff for overload spikes
+                        wait = 4 * attempt
                         yield _sse({
                             "step": 4,
                             "step_progress": 25,
                             "overall_progress": 75,
                             "stage": "Transient Retry",
-                            "detail": f"{model_name} busy — waiting {wait}s before retry ({attempt + 1}/{MAX_RETRIES})...",
+                            "detail": f"{model_name} busy — waiting {wait}s before final retry ({attempt + 1}/{max_attempts})...",
                             "model": model_name,
-                            "message": f"{model_name} is busy — waiting {wait}s before retry {attempt + 1}/{MAX_RETRIES}..."
+                            "message": f"{model_name} is busy — waiting {wait}s before retry {attempt + 1}/{max_attempts}..."
                         })
                         await asyncio.sleep(wait)
 
@@ -1243,7 +1469,7 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                         "stage": "Neural Model Dispatch",
                         "detail": f"Dispatched {len(transcript_dump)} lines to {model_name}...",
                         "model": model_name,
-                        "message": f"Calling {model_name} (attempt {attempt + 1}/{MAX_RETRIES})..."
+                        "message": f"Calling {model_name} (attempt {attempt + 1}/{max_attempts})..."
                     })
 
                     # Execute Gemini call with heartbeat and balanced timeout
@@ -1255,7 +1481,7 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                             response_mime_type="application/json",
                             response_schema=VideoAnalysis,
                             temperature=0.2,
-                            max_output_tokens=65536,
+                            max_output_tokens=model_max_tokens,
                         )
                     ))
 
@@ -1322,25 +1548,8 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                         parsed_data = None
                         if hasattr(resp_candidate, 'parsed') and resp_candidate.parsed is not None:
                             parsed = resp_candidate.parsed
-                            raw_clips = getattr(parsed, 'clips', []) or []
-                            if raw_clips:
-                                parsed_data = {
-                                    "summary": getattr(parsed, 'summary', ''),
-                                    "clips": [
-                                        {
-                                            "title": sanitize_first_person_title(getattr(c, 'title', ''), channel, lang=lang_code),
-                                            "start_time": getattr(c, 'start_time', 0.0),
-                                            "end_time": getattr(c, 'end_time', 0.0),
-                                            "hook_time": getattr(c, 'hook_time', None),
-                                            "virality_score": getattr(c, 'virality_score', 0),
-                                            "key_quotes": getattr(c, 'key_quotes', []),
-                                            "title_suggestion": sanitize_first_person_title(getattr(c, 'title_suggestion', ''), channel, lang=lang_code),
-                                            "caption_suggestion": getattr(c, 'caption_suggestion', ''),
-                                            "hashtag_suggestion": getattr(c, 'hashtag_suggestion', ''),
-                                        }
-                                        for c in raw_clips
-                                    ]
-                                }
+                            if getattr(parsed, 'clips', None):
+                                parsed_data = _format_parsed_dict(parsed.model_dump(), channel, lang_code)
 
                         # Lenient fallback parser (repairs truncated/unescaped JSON from text)
                         if parsed_data is None and hasattr(resp_candidate, 'text') and resp_candidate.text:
@@ -1375,6 +1584,10 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                         err_str = str(e).lower()
                         logger.warning(f"Error from {model_name} (attempt {attempt + 1}): {e}")
 
+                        if any(x in err_str for x in ('401', '403', 'api_key_invalid', 'api key not valid', 'permission_denied', 'permission')):
+                            encountered_auth_error = e
+                            break
+
                         if any(x in err_str for x in ('429', 'quota', 'resource exhausted', 'rate limit')):
                             encountered_quota_error = e
                             break
@@ -1386,7 +1599,13 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                         if not is_server_busy:
                             break
 
+                        if is_server_busy and next_model_hint is not None:
+                            logger.info(f"{model_name} is busy/overloaded (503). Fast-switching immediately to fallback {next_model_hint}...")
+                            break
+
                 if analysis_data is not None and response is not None:
+                    break
+                if encountered_auth_error is not None:
                     break
 
                 if next_model_hint is not None:
@@ -1397,47 +1616,46 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                         "step": 4,
                         "step_progress": 35,
                         "overall_progress": 76,
-                        "stage": "Flash Fallback",
-                        "detail": f"{model_name} {err_summary} — switching to fallback {next_model_hint}...",
+                        "stage": "Model Pool Fallback",
+                        "detail": f"{model_name} {err_summary} — switching to {next_model_hint}...",
                         "model": next_model_hint,
-                        "message": f"{model_name} {err_summary} — switching to flash fallback model {next_model_hint}..."
+                        "message": f"{model_name} {err_summary} — trying next Gemini pool ({next_model_hint})..."
                     })
 
         if analysis_data is None:
-            # If any model in the fallback chain suffered quota exhaustion, prioritize showing the quota explanation
-            error_to_report = encountered_quota_error or last_error
+            error_to_report = encountered_auth_error or encountered_quota_error or last_error
+            tried_preview = ', '.join(models_to_try[:5])
             if error_to_report is not None:
                 err_str = str(error_to_report).lower()
-                if any(x in err_str for x in ('429', 'quota', 'resource exhausted', 'rate limit')):
+                if any(x in err_str for x in ('401', '403', 'api_key', 'api key not valid', 'invalid', 'permission')):
                     yield _sse({
-                        "error": "Quota limit reached across all available Gemini Flash models for this API key. Free keys have a request limit per minute. Please change your API key, generate a fresh free key at aistudio.google.com, or wait 30–60 seconds before trying again.",
+                        "error": "API key Gemini tidak valid atau dibatasi aksesnya. Pastikan key baru disalin penuh dari aistudio.google.com tanpa spasi.",
+                        "status": 401
+                    })
+                elif any(x in err_str for x in ('429', 'quota', 'resource exhausted', 'rate limit')):
+                    yield _sse({
+                        "error": f"Batas kuota / rate-limit tercapai pada key ini setelah mencoba {tried_preview}. Tunggu 30–60 detik lalu coba lagi, atau ganti ke Provider ChatGPT.",
                         "status": 429
                     })
                 elif any(x in err_str for x in ('503', 'unavailable', 'overloaded')):
                     yield _sse({
-                        "error": "Google Gemini servers are currently experiencing high demand across all Flash models. Please change to a different Gemini API key or wait a few moments and try again.",
+                        "error": f"Server Google Gemini sedang padat / overload (503 High Demand) di semua model yang diuji ({tried_preview}). Ini gangguan kapasitas sementara dari server Google (bukan karena API Key baru Anda salah). Tunggu 30–60 detik lalu coba lagi, atau ubah Provider AI ke ChatGPT di atas.",
                         "status": 503
                     })
-                elif any(x in err_str for x in ('401', '403', 'api_key', 'invalid', 'permission')):
-                    yield _sse({
-                        "error": "Invalid or restricted Gemini API key. Please change your API key or generate a new free key at aistudio.google.com.",
-                        "status": 401
-                    })
                 elif any(x in err_str for x in ('404', 'not found', 'not supported')):
-                    models_preview = ', '.join(models_to_try[:3])
                     yield _sse({
-                        "error": f"All tested Gemini Flash models ({models_preview}...) were unavailable or not supported for this API key. Please change your Gemini API key or generate a new one at aistudio.google.com.",
+                        "error": f"Model Gemini yang diuji ({tried_preview}) tidak tersedia untuk API key ini. Pilih model lain dari daftar dropdown atau buat API key baru di aistudio.google.com.",
                         "status": 404
                     })
                 else:
-                    logger.error(f"Gemini error after all fallback models: {error_to_report}")
+                    logger.error(f"Gemini error after all fallback models ({tried_preview}): {error_to_report}")
                     yield _sse({
-                        "error": f"AI analysis failed across all available Flash models ({str(error_to_report)}). Please change your Gemini API key or try again in a few moments.",
+                        "error": f"Analisis AI gagal setelah mencoba ({tried_preview}): {str(error_to_report)}. Coba ulangi sebentar lagi atau pilih Provider ChatGPT.",
                         "status": 500
                     })
             else:
                 yield _sse({
-                    "error": "No response received after trying all available Gemini Flash models. Please change your Gemini API key or try again in a few moments.",
+                    "error": f"Tidak ada respons dari Gemini setelah mencoba ({tried_preview}). Silakan coba lagi atau ganti Provider ke ChatGPT.",
                     "status": 500
                 })
             return
@@ -1521,15 +1739,17 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
             if hook is None or not (start <= hook <= end):
                 hook = start
 
-            # Enforce max 90 seconds (1m 30s) duration constraint for auto duration mode
-            if is_auto_duration and (end - start) > 90.0:
-                max_end = start + 90.0
-                best_end = max_end
-                for l in enriched_transcript:
-                    l_end = l.get('end', 0.0)
-                    if start + 15.0 <= l_end <= max_end:
-                        best_end = l_end
-                end = best_end
+            # Snap start/end strictly to complete spoken sentences so stories never clip mid-thought
+            max_dur_cap = 125.0 if (is_auto_duration or is_long_story_duration) else 95.0
+            start, end = _snap_clip_bounds_to_complete_sentences(
+                start,
+                end,
+                enriched_transcript,
+                video_duration=duration,
+                hard_max_dur=max_dur_cap,
+            )
+            if hook is None or not (start <= hook <= end):
+                hook = start
 
             clip_lines = [
                 line.get("text", "")
@@ -1537,21 +1757,87 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
                 if max(line.get("start", 0.0), start) < min(line.get("end", 0.0), end)
             ]
 
-            # Ensure hashtags are always lowercase
+            # Ensure hashtags are always lowercase and never missing
             caption_sug = lowercase_hashtags_in_string(raw_clip.get('caption_suggestion', ''))
             hashtag_sug = lowercase_hashtags_in_string(raw_clip.get('hashtag_suggestion', ''))
+            clean_title_sug = sanitize_first_person_title(raw_clip.get('title_suggestion', ''), channel, lang=lang_code)
+            clean_title_main = sanitize_first_person_title(raw_clip.get('title', ''), channel, lang=lang_code)
+            if not caption_sug:
+                ref_title = clean_title_sug or clean_title_main or "Highlight"
+                if lang_code == 'id':
+                    caption_sug = f"{ref_title} — simak poin pentingnya sampai habis. Menurut kamu gimana?"
+                else:
+                    caption_sug = f"{ref_title} — watch till the end for the full takeaway. What do you think?"
+            if not hashtag_sug:
+                hashtag_sug = "#fyp #reels #shorts #viral #edukasi #podcast" if lang_code == 'id' else "#fyp #reels #shorts #viral #podcast #insights"
+
+            # Default Open-Loop 3-stage arc & visual directives when fallback/model omits them
+            raw_story = raw_clip.get('story_structure') or []
+            if not raw_story:
+                clip_len = max(1.0, end - start)
+                mid_t = round(start + min(4.0, clip_len * 0.15), 2)
+                payoff_t = round(max(mid_t + 1.0, end - min(10.0, clip_len * 0.25)), 2)
+                hr_s = raw_clip.get('hook_reorder_start')
+                hr_e = raw_clip.get('hook_reorder_end')
+                hook_s_t = hr_s if (hr_s is not None and hr_e is not None) else start
+                hook_e_t = hr_e if (hr_s is not None and hr_e is not None) else mid_t
+                raw_story = [
+                    {
+                        "order": 1,
+                        "role": "Hook (Klimaks/Pancingan)" if lang_code == 'id' else "Hook (Climax / Teaser)",
+                        "start_time": float(hook_s_t),
+                        "end_time": float(hook_e_t),
+                        "transcript_excerpt": (clip_lines[0] if clip_lines else ""),
+                    },
+                    {
+                        "order": 2,
+                        "role": "Konteks & Konflik (Alur Tetapi/Oleh Karena Itu)" if lang_code == 'id' else "Context & Conflict (But / Therefore)",
+                        "start_time": float(start),
+                        "end_time": float(payoff_t),
+                        "transcript_excerpt": (" ".join(clip_lines[1:3]) if len(clip_lines) > 1 else ""),
+                    },
+                    {
+                        "order": 3,
+                        "role": "Resolusi / Jawaban Akhir" if lang_code == 'id' else "Resolution / Final Payoff",
+                        "start_time": float(payoff_t),
+                        "end_time": float(end),
+                        "transcript_excerpt": (clip_lines[-1] if clip_lines else ""),
+                    },
+                ]
+
+            raw_vis = raw_clip.get('visual_instructions') or []
+            if not raw_vis:
+                hl_txt = clean_title_sug or clean_title_main or "Hook Utama"
+                mid_sec = int(max(8, min(25, round((end - start) * 0.4))))
+                mid_label = f"00:{mid_sec:02d}"
+                raw_vis = (
+                    [
+                        {"relative_timestamp": "00:00 - 00:05", "action": f"Tampilkan spanduk '{hl_txt}' di atas + efek zoom perlahan 105%"},
+                        {"relative_timestamp": mid_label, "action": "Potong sorotan kamera atau sisipkan B-roll untuk menjaga retensi visual"},
+                    ]
+                    if lang_code == 'id' else
+                    [
+                        {"relative_timestamp": "00:00 - 00:05", "action": f"Display hook banner '{hl_txt}' at top + subtle 105% slow zoom"},
+                        {"relative_timestamp": mid_label, "action": "Switch speaker framing or cut to B-roll to reset visual attention"},
+                    ]
+                )
 
             final_clips.append(ViralClip(
-                title=sanitize_first_person_title(raw_clip.get('title', ''), channel, lang=lang_code),
+                title=clean_title_main,
                 start_time=start,
                 end_time=end,
                 hook_time=hook,
+                hook_reorder_start=raw_clip.get('hook_reorder_start'),
+                hook_reorder_end=raw_clip.get('hook_reorder_end'),
                 virality_score=raw_clip.get('virality_score', 0),
                 key_quotes=raw_clip.get('key_quotes') or [],
                 transcript=" ".join(clip_lines),
-                title_suggestion=sanitize_first_person_title(raw_clip.get('title_suggestion', ''), channel, lang=lang_code),
+                title_suggestion=clean_title_sug,
                 caption_suggestion=caption_sug,
-                hashtag_suggestion=hashtag_sug
+                hashtag_suggestion=hashtag_sug,
+                hook_variations=raw_clip.get('hook_variations') or [],
+                story_structure=raw_story,
+                visual_instructions=raw_vis,
             ))
 
         # Enforce max constraint of ~200 clips for auto clip count
@@ -1581,6 +1867,7 @@ async def analyze_video(request: AnalyzeRequest, http_request: Request):
         clean_summary = lowercase_hashtags_in_string(analysis_data.get("summary", ""))
 
         final_result = AnalyzeResponse(
+            analysis_mode=request.analysis_mode,
             video_id=video_id,
             title=title,
             channel=channel,

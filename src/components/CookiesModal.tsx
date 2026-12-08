@@ -24,7 +24,8 @@ export const CookiesModal: React.FC<CookiesModalProps> = ({
   onClose,
   onCookieStatusChange,
 }) => {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const isDesktopApp = Boolean((window as any).clipdonsDesktop?.isDesktop);
   const [cookieText, setCookieText] = useState<string>('');
   const [isCookieActive, setIsCookieActive] = useState<boolean>(false);
   const [cookieSize, setCookieSize] = useState<number>(0);
@@ -152,6 +153,15 @@ export const CookiesModal: React.FC<CookiesModalProps> = ({
     }
   };
 
+  const openInSystemBrowser = (targetUrl: string) => {
+    const desktopApi = (window as any).clipdonsDesktop;
+    if (desktopApi?.openExternal) {
+      desktopApi.openExternal(targetUrl);
+    } else {
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="cookies-modal-card" onClick={(e) => e.stopPropagation()}>
@@ -241,6 +251,48 @@ export const CookiesModal: React.FC<CookiesModalProps> = ({
             </div>
           )}
 
+          {/* Desktop Real-Browser Guided Shortcut (Google blocks embedded Electron login) */}
+          {isDesktopApp && (
+            <div className="desktop-youtube-login-card">
+              <div className="desktop-yt-login-header">
+                <span className="desktop-yt-badge">
+                  {language === 'id' ? '💡 CARA TERCEPAT DI APLIKASI DESKTOP' : '💡 DESKTOP QUICK GUIDE'}
+                </span>
+                <h3>
+                  {language === 'id' ? 'Ambil Cookies via Browser Asli (Sekali Setup)' : 'Export Cookies via Your Regular Browser'}
+                </h3>
+                <p>
+                  {language === 'id'
+                    ? 'Google memblokir login di dalam jendela aplikasi desktop ("browser may not be secure"). Buka Chrome/Edge biasa lewat tombol di bawah, export cookies.txt, lalu seret filenya ke kotak bawah.'
+                    : 'Google blocks login inside desktop app windows. Use your normal Chrome/Edge browser via the buttons below, export cookies.txt, and drop it below.'}
+                </p>
+              </div>
+              <div className="desktop-yt-shortcut-row">
+                <button
+                  type="button"
+                  className="desktop-yt-shortcut-btn primary"
+                  onClick={() => openInSystemBrowser('https://chromewebstore.google.com/search/Get%20cookies.txt%20LOCALLY')}
+                >
+                  <span>🧩</span>
+                  <span>{language === 'id' ? '1. Buka Extension di Chrome' : '1. Open Chrome Extension'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="desktop-yt-shortcut-btn"
+                  onClick={() => openInSystemBrowser('https://www.youtube.com')}
+                >
+                  <span>▶️</span>
+                  <span>{language === 'id' ? '2. Buka YouTube di Browser' : '2. Open YouTube.com'}</span>
+                </button>
+              </div>
+              <span className="desktop-yt-footnote">
+                {language === 'id'
+                  ? 'Catatan: Upload File Lokal & Google Drive tidak memerlukan cookies sama sekali. Banyak video YouTube juga tetap bisa dianalisis tanpa cookies.'
+                  : 'Note: Local File Upload & Google Drive never require cookies.'}
+              </span>
+            </div>
+          )}
+
           {/* Input & Upload */}
           <div className="cookies-body-section">
             <div className="cookies-upload-row">
@@ -258,7 +310,7 @@ export const CookiesModal: React.FC<CookiesModalProps> = ({
 
             <textarea
               className="cookies-textarea"
-              rows={7}
+              rows={isDesktopApp ? 6 : 7}
               placeholder={`# Netscape HTTP Cookie File (.txt) or JSON format (.json):\n# http://curl.haxx.se/rfc/cookie_spec.html\n.youtube.com\tTRUE\t/\tTRUE\t1750000000\tSID\t...\n\n# Or paste JSON format from Cookie-Editor / EditThisCookie:\n[{"domain": ".youtube.com", "name": "SID", "value": "..."}]`}
               value={cookieText}
               onChange={(e) => setCookieText(e.target.value)}
@@ -274,26 +326,28 @@ export const CookiesModal: React.FC<CookiesModalProps> = ({
               }}
             />
 
-            <div className="cookies-guide-card">
-              <h4>{t.cookies.guideTitle}</h4>
-              <ol>
-                <li>
-                  {t.cookies.guideStep1Prefix}
-                  <strong>{t.cookies.guideStep1Name}</strong>
-                  {t.cookies.guideStep1Suffix}
-                </li>
-                <li>
-                  {t.cookies.guideStep2Prefix}
-                  <a href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">YouTube.com</a>
-                  {t.cookies.guideStep2Suffix}
-                </li>
-                <li>
-                  {t.cookies.guideStep3Prefix}
-                  <strong>{t.cookies.guideStep3Export}</strong>
-                  {t.cookies.guideStep3Suffix}
-                </li>
-              </ol>
-            </div>
+            {!isDesktopApp && (
+              <div className="cookies-guide-card">
+                <h4>{t.cookies.guideTitle}</h4>
+                <ol>
+                  <li>
+                    {t.cookies.guideStep1Prefix}
+                    <strong>{t.cookies.guideStep1Name}</strong>
+                    {t.cookies.guideStep1Suffix}
+                  </li>
+                  <li>
+                    {t.cookies.guideStep2Prefix}
+                    <a href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">YouTube.com</a>
+                    {t.cookies.guideStep2Suffix}
+                  </li>
+                  <li>
+                    {t.cookies.guideStep3Prefix}
+                    <strong>{t.cookies.guideStep3Export}</strong>
+                    {t.cookies.guideStep3Suffix}
+                  </li>
+                </ol>
+              </div>
+            )}
           </div>
         </div>
 

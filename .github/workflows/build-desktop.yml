@@ -1,0 +1,59 @@
+name: Build ClipDons Desktop (.dmg & .exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install FFmpeg Full (with libass)
+        run: brew install ffmpeg-full
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv .venv_mac
+          .venv_mac/bin/pip install --upgrade pip
+          .venv_mac/bin/pip install -r backend/requirements.txt pyinstaller
+      - name: Install Node dependencies & build DMG
+        run: |
+          npm ci
+          npm run build:dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClipDons-macOS-DMG
+          path: dist_installer/*.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install --upgrade pip
+          .venv\Scripts\python.exe -m pip install -r backend/requirements.txt pyinstaller
+      - name: Install Node dependencies & build EXE
+        run: |
+          npm ci
+          npm run build:exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClipDons-Windows-EXE
+          path: |
+            dist_installer/*.exe

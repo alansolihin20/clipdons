@@ -48,7 +48,13 @@ def require_local(request):
 
 class ChatGPTAuth:
     def __init__(self, directory=None):
-        self.directory = Path(directory or Path(__file__).resolve().parents[2] / '.cliploop' / 'auth')
+        data_root = os.environ.get('CLIPDONS_DATA_DIR', '').strip()
+        default_dir = (
+            Path(data_root).expanduser() / '.cliploop' / 'auth'
+            if data_root
+            else Path(__file__).resolve().parents[2] / '.cliploop' / 'auth'
+        )
+        self.directory = Path(directory or default_dir)
         self._attempt = None
         self._guard = threading.RLock()
         self._jwks = jwt.PyJWKClient(ISSUER + '/.well-known/jwks.json', lifespan=300, timeout=15)

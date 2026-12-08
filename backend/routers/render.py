@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import time
 import uuid
 import zipfile
@@ -14,14 +15,23 @@ from fastapi.responses import FileResponse, StreamingResponse
 from backend.config import (
     ACTIVE_ENCODER_NAME,
     EXPORTS_DIR,
+    TEMP_DIR,
+    build_subtitle_cues,
     detect_hardware_support,
+    download_clip_segment,
+    is_valid_mp4,
     logger,
+    transcribe_clip_words,
 )
+from backend.routers.media import _find_video_file_on_disk
 from backend.schemas.render import (
+    ClipSubtitlesRequest,
     RenderBatchRequest,
     RenderSettingsModel,
     RetryBatchRequest,
+    TranslateSubtitlesRequest,
 )
+from backend.services.translate_service import normalize_translate_target, translate_subtitle_cues
 from backend.services.football_edits import football_edit_plans
 from backend.services.render_service import (
     BATCH_REQUESTS,
@@ -294,3 +304,117 @@ def get_hardware_acceleration_status():
             },
         ],
     }
+
+
+@router.post("/api/clip-subtitles")
+async def generate_clip_subtitles_preview(request: ClipSubtitlesRequest):
+    """
+    Generates accurate, word-synced subtitle cues for a clip BEFORE rendering using
+    Whisper 'small' on the actual clip audio so users can inspect & edit every line in Studio.
+    """
+    start_t = max(0.0, float(request.start_time))
+    end_t = max(start_t + 1.0, float(request.end_time))
+    dur_t = end_t - start_t
+    safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", request.video_id or "clip")[:40] or "clip"
+
+    temp_wav_path = TEMP_DIR / f"sub_prev_{safe_vid}_{int(start_t*10)}_{int(end_t*10)}_{uuid.uuid4().hex[:6]}.wav"
+    downloaded_seg_path: Optional[str] = None
+    audio_source_path: Optional[str] = None
+
+    try:
+        # 1. Check local uploads / cached yt_audio files on disk first (ultra-fast 0.2s FFmpeg slice)
+        local_src = _find_video_file_on_disk(request.video_id)
+        if not local_src:
+            for cand in TEMP_DIR.glob(f"yt_audio_{safe_vid}.*"):
+                if cand.is_file() and cand.stat().st_size > 10000:
+                    local_src = cand
+                    break
+
+        if local_src and local_src.exists():
+            ffmpeg_cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{start_t:.3f}",
+                "-t", f"{dur_t:.3f}",
+                "-i", str(local_src),
+                "-vn", "-ac", "1", "-ar", "16000",
+                str(temp_wav_path),
+            ]
+            await asyncio.to_thread(subprocess.run, ffmpeg_cmd, check=True, timeout=60)
+            if temp_wav_path.exists() and temp_wav_path.stat().st_size > 1000:
+                audio_source_path = str(temp_wav_path)
+
+        # 2. Otherwise download/reuse lightweight clip segment from YouTube
+        if not audio_source_path:
+            cached_seg_name = f"sub_cache_{safe_vid}_{int(start_t*10)}_{int(end_t*10)}.mp4"
+            cached_seg_file = TEMP_DIR / cached_seg_name
+            if cached_seg_file.exists() and is_valid_mp4(cached_seg_file):
+                downloaded_seg_path = str(cached_seg_file)
+            else:
+                downloaded_seg_path = await asyncio.to_thread(
+                    download_clip_segment,
+                    request.video_url,
+                    start_t,
+                    end_t,
+                    cached_seg_name,
+                    request.cookies,
+                )
+            if not downloaded_seg_path or not os.path.exists(downloaded_seg_path):
+                raise RuntimeError("Could not retrieve audio segment for subtitle preview.")
+            audio_source_path = downloaded_seg_path
+
+        # 3. Transcribe spoken audio with Whisper 'small' and pack into exact ASS cues
+        words = await asyncio.to_thread(
+            transcribe_clip_words,
+            audio_source_path,
+            request.fallback_transcript,
+            start_t,
+            end_t,
+            None,
+            request.language,
+        )
+        cues = build_subtitle_cues(words)
+        return {
+            "status": "success",
+            "cues": cues,
+            "word_count": len(words),
+            "source": "whisper" if words else "empty",
+        }
+    except Exception as e:
+        logger.error(f"Pre-render subtitle generation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if temp_wav_path.exists():
+            try:
+                temp_wav_path.unlink()
+            except Exception:
+                pass
+
+
+@router.post("/api/translate-subtitles")
+async def translate_clip_subtitles_endpoint(request: TranslateSubtitlesRequest):
+    """
+    Translates pre-render subtitle cues into the user's requested target language while
+    preserving timestamps and regenerating word timings for kinetic typography animations.
+    """
+    target_norm = normalize_translate_target(request.target_language)
+    if not target_norm:
+        return {
+            "status": "success",
+            "target_language": "original",
+            "cues": request.cues,
+        }
+    try:
+        translated = await asyncio.to_thread(
+            translate_subtitle_cues,
+            request.cues or [],
+            target_norm,
+            request.source_language or "auto",
+        )
+        return {
+            "status": "success",
+            "target_language": target_norm,
+            "cues": translated,
+        }
+    except Exception as e:
+        logger.error(f"Subtitle translation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))

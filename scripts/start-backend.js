@@ -39,6 +39,17 @@ function getSanitizedEnv(pythonExe) {
     if (fs.existsSync(sys32) && !pathParts.includes(sys32)) {
       pathParts.push(sys32);
     }
+  } else {
+    // On macOS, prioritize keg-only ffmpeg-full (which contains libass for subtitles)
+    const ffmpegPaths = [
+      '/opt/homebrew/opt/ffmpeg-full/bin',
+      '/usr/local/opt/ffmpeg-full/bin'
+    ];
+    for (const f of ffmpegPaths) {
+      if (fs.existsSync(f) && !pathParts.includes(f)) {
+        pathParts.unshift(f);
+      }
+    }
   }
 
   const unifiedPath = pathParts.join(path.delimiter);
@@ -55,14 +66,18 @@ function findPythonCandidates() {
   const candidates = [];
 
   // 1. Local project virtual environments (highest priority)
-  const venvNames = ['venv', '.venv', 'env', '.env'];
+  // Support both Windows and Mac virtual environments side-by-side (e.g. .venv on Windows, .venv_mac on Mac)
+  const venvNames = isWindows
+    ? ['venv', '.venv', 'env', '.env']
+    : ['.venv_mac', 'venv_mac', 'venv', '.venv', 'env', '.env'];
+
   for (const v of venvNames) {
     const winPath = path.join(rootDir, v, 'Scripts', 'python.exe');
     const unixPath = path.join(rootDir, v, 'bin', 'python');
     if (isWindows && fs.existsSync(winPath)) {
-      candidates.push({ exe: winPath, args: [], name: `${v}/Scripts/python.exe` });
+      candidates.push({ exe: winPath, args: [], name: `${v}/Scripts/python.exe`, isVenv: true });
     } else if (!isWindows && fs.existsSync(unixPath)) {
-      candidates.push({ exe: unixPath, args: [], name: `${v}/bin/python` });
+      candidates.push({ exe: unixPath, args: [], name: `${v}/bin/python`, isVenv: true });
     }
   }
 
@@ -72,13 +87,19 @@ function findPythonCandidates() {
   }
 
   // 3. System commands
-  candidates.push({ exe: 'python', args: [], name: 'System python' });
   if (isWindows) {
+    candidates.push({ exe: 'python', args: [], name: 'System python' });
     candidates.push({ exe: 'py', args: ['-3'], name: 'Windows Python Launcher (py -3)' });
+    candidates.push({ exe: 'python3', args: [], name: 'System python3' });
+  } else {
+    // Check specific versions first (Python 3.10+ required)
+    const unixCmds = ['python3.11', 'python3.12', 'python3.10', 'python3.13', 'python3', 'python'];
+    for (const cmd of unixCmds) {
+      candidates.push({ exe: cmd, args: [], name: `System ${cmd}` });
+    }
   }
-  candidates.push({ exe: 'python3', args: [], name: 'System python3' });
 
-  // 4. Windows standard installation locations fallback
+  // 4. Installation locations fallback
   if (isWindows) {
     const localAppData = process.env.LOCALAPPDATA;
     if (localAppData) {
@@ -130,6 +151,24 @@ function findPythonCandidates() {
         candidates.push({ exe: p, args: [], name: p });
       }
     }
+  } else {
+    // Standard macOS Homebrew and Unix installation paths
+    const standardUnixPaths = [
+      '/opt/homebrew/bin/python3.11',
+      '/opt/homebrew/bin/python3.12',
+      '/opt/homebrew/bin/python3.10',
+      '/opt/homebrew/bin/python3.13',
+      '/opt/homebrew/bin/python3',
+      '/usr/local/bin/python3.11',
+      '/usr/local/bin/python3.12',
+      '/usr/local/bin/python3.10',
+      '/usr/local/bin/python3'
+    ];
+    for (const p of standardUnixPaths) {
+      if (fs.existsSync(p)) {
+        candidates.push({ exe: p, args: [], name: p });
+      }
+    }
   }
 
   return candidates;
@@ -155,10 +194,10 @@ function testPython(candidate) {
       return { works: true, hasDependencies: true };
     }
 
-    // Basic test: check if Python runs at all
-    const basicRes = spawnSync(
+    // Version test: ensure Python runs AND is >= 3.10
+    const verRes = spawnSync(
       candidate.exe,
-      [...candidate.args, '--version'],
+      [...candidate.args, '-c', 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}"); sys.exit(0 if (sys.version_info.major == 3 and sys.version_info.minor >= 10) else 1)'],
       {
         cwd: rootDir,
         timeout: 5000,
@@ -168,9 +207,8 @@ function testPython(candidate) {
       }
     );
 
-    const versionOutput = (basicRes.stdout || '') + (basicRes.stderr || '');
-    if (basicRes.status === 0 || versionOutput.toLowerCase().includes('python')) {
-      return { works: true, hasDependencies: false };
+    if (verRes.status === 0) {
+      return { works: true, hasDependencies: false, version: (verRes.stdout || '').trim() };
     }
   } catch (err) {
     // Ignore execution errors
@@ -197,6 +235,52 @@ function installDependencies(candidate) {
   return pipRes.status === 0;
 }
 
+function prepareEnvironment(candidate) {
+  // If candidate is already a virtual environment, just install requirements into it
+  if (candidate.isVenv) {
+    const ok = installDependencies(candidate);
+    return ok ? candidate : null;
+  }
+
+  // For system Python on macOS/Unix or Windows, create a dedicated project venv to prevent permission errors and PEP 668 issues
+  const targetDirName = isWindows
+    ? (fs.existsSync(path.join(rootDir, '.venv')) ? 'venv' : '.venv')
+    : (fs.existsSync(path.join(rootDir, '.venv', 'Scripts')) ? '.venv_mac' : '.venv');
+  const targetPath = path.join(rootDir, targetDirName);
+
+  console.log('\x1b[33m%s\x1b[0m', `⚙️ Creating local virtual environment (${targetDirName}) with ${candidate.name}...`);
+  const venvRes = spawnSync(
+    candidate.exe,
+    [...candidate.args, '-m', 'venv', targetPath],
+    {
+      cwd: rootDir,
+      stdio: 'inherit',
+      shell: false,
+      env: getSanitizedEnv(candidate.exe)
+    }
+  );
+
+  if (venvRes.status !== 0) {
+    console.warn('\x1b[31m%s\x1b[0m', `⚠️ Failed to create virtual environment in ${targetDirName}. Attempting direct install...`);
+    const directOk = installDependencies(candidate);
+    return directOk ? candidate : null;
+  }
+
+  const venvExe = isWindows
+    ? path.join(targetPath, 'Scripts', 'python.exe')
+    : path.join(targetPath, 'bin', 'python');
+
+  const venvCandidate = {
+    exe: venvExe,
+    args: [],
+    name: `${targetDirName} (${isWindows ? 'Windows' : 'Unix'})`,
+    isVenv: true
+  };
+
+  const installed = installDependencies(venvCandidate);
+  return installed ? venvCandidate : null;
+}
+
 async function start() {
   console.log('\x1b[36m%s\x1b[0m', '⚡ [Cheat Clip Pro] Initializing Fast & Resilient Python Backend Server...');
 
@@ -218,10 +302,10 @@ async function start() {
       const test = testPython(c);
       if (test.works) {
         console.log('\x1b[33m%s\x1b[0m', `⚠️ Python found (${c.name}), but required backend packages are missing or incomplete.`);
-        const installed = installDependencies(c);
-        if (installed) {
-          selectedCandidate = c;
-          console.log('\x1b[32m%s\x1b[0m', `✓ Dependencies installed successfully on ${c.name}`);
+        const candidateOrVenv = prepareEnvironment(c);
+        if (candidateOrVenv) {
+          selectedCandidate = candidateOrVenv;
+          console.log('\x1b[32m%s\x1b[0m', `✓ Dependencies installed successfully on ${selectedCandidate.name}`);
         } else {
           console.warn('\x1b[31m%s\x1b[0m', `⚠️ Failed to auto-install dependencies on ${c.name}.`);
         }
@@ -231,14 +315,20 @@ async function start() {
   }
 
   if (!selectedCandidate) {
-    console.error('\x1b[31m%s\x1b[0m', '❌ No working Python installation found!');
-    console.error('\x1b[33m%s\x1b[0m', '💡 Please install Python 3.10+ from https://www.python.org/downloads/');
-    console.error('\x1b[33m%s\x1b[0m', '   Make sure to check "Add Python to PATH" during installation.');
+    console.error('\x1b[31m%s\x1b[0m', '❌ No compatible Python 3.10+ installation found!');
+    if (!isWindows) {
+      console.error('\x1b[33m%s\x1b[0m', '💡 On macOS, please install Python 3.11 via Homebrew:');
+      console.error('\x1b[36m%s\x1b[0m', '   brew install python@3.11');
+      console.error('\x1b[33m%s\x1b[0m', '   or download Python 3.11+ from https://www.python.org/downloads/mac-osx/');
+    } else {
+      console.error('\x1b[33m%s\x1b[0m', '💡 Please install Python 3.10+ from https://www.python.org/downloads/');
+      console.error('\x1b[33m%s\x1b[0m', '   Make sure to check "Add Python to PATH" during installation.');
+    }
     process.exit(1);
   }
 
   const pythonExe = selectedCandidate.exe;
-  const baseArgs = selectedCandidate.args;
+  const baseArgs = selectedCandidate.args || [];
   const backendEnv = getSanitizedEnv(pythonExe);
 
   const uvicornArgs = [
@@ -290,4 +380,3 @@ async function start() {
 }
 
 start();
-

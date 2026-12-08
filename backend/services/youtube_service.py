@@ -124,16 +124,8 @@ def prioritize_transcripts(transcripts: list, expected_lang: Optional[str] = Non
         if matching_tracks:
             return sorted(matching_tracks, key=lambda t: 1 if getattr(t, 'is_generated', False) else 0)
 
-        # 2. If direct track not found, try translating available translatable tracks to target_lang
-        for t in transcripts:
-            if getattr(t, 'is_translatable', False) and callable(getattr(t, 'translate', None)):
-                try:
-                    translated = t.translate(target_lang)
-                    if translated:
-                        logger.info(f"Using translated transcript track to {target_lang} from {getattr(t, 'language_code', 'unknown')}")
-                        return [translated]
-                except Exception as tr_err:
-                    logger.warning(f"Failed to translate transcript {getattr(t, 'language_code', '')} to {target_lang}: {tr_err}")
+        # Do NOT auto-translate with t.translate() because machine translation destroys spoken vocabulary and generates garbled nonsensical words.
+        # Fallback to direct allowed original audio tracks or Whisper acoustic transcription.
 
     # Fallback when target_lang is unknown: filter allowed id/en tracks, manual first
     allowed = [t for t in transcripts if _clean_code(t) in ('id', 'en')]
@@ -633,14 +625,37 @@ def download_youtube_audio_file(
     target_dir = Path(output_dir) if output_dir else TEMP_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Check for existing cached audio
+    # Check for existing cached audio (ignore macOS AppleDouble dotfiles & partial downloads)
     for cand in target_dir.glob(f"yt_audio_{video_id}.*"):
-        if cand.is_file() and cand.stat().st_size > 10000:
+        if (
+            not cand.name.startswith(".")
+            and not cand.name.endswith((".part", ".ytdl"))
+            and cand.is_file()
+            and cand.stat().st_size > 10000
+        ):
             logger.info(f"Using cached YouTube audio file: {cand}")
             return cand
 
     if on_progress:
-        on_progress("Downloading Audio Track", "Downloading audio stream for Whisper speech transcription...", 35)
+        on_progress("Downloading Audio Track", "Downloading low-bitrate audio stream for Whisper speech transcription...", 35)
+
+    last_hook_emit = 0.0
+
+    def _ytdlp_progress_hook(d: dict):
+        nonlocal last_hook_emit
+        if not on_progress or d.get("status") != "downloading":
+            return
+        now = time.monotonic()
+        if now - last_hook_emit < 0.8:
+            return
+        last_hook_emit = now
+        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        dl = d.get("downloaded_bytes") or 0
+        if total > 0:
+            pct = min(98, max(35, 35 + int((dl / total) * 60)))
+            mb_dl = dl / (1024 * 1024)
+            mb_tot = total / (1024 * 1024)
+            on_progress("Downloading Audio Track", f"Downloading audio ({mb_dl:.1f}/{mb_tot:.1f} MB) for Whisper AI...", pct)
 
     with ephemeral_cookies_file(cookies_content) as temp_cookies:
         eff_cookies = temp_cookies or get_effective_cookies_path()
@@ -656,14 +671,18 @@ def download_youtube_audio_file(
 
         for clients in client_combinations:
             ydl_opts = {
-                'format': 'bestaudio[ext=m4a]/bestaudio/best[height<=360]/best',
+                # Whisper downsamples to 16kHz mono anyway — lowest-bitrate audio (~32-64kbps)
+                # downloads ~6-8x faster than high-bitrate tracks or video fallbacks on long podcasts.
+                'format': 'worstaudio[abr>=24]/worstaudio/bestaudio[abr<=96]/bestaudio/worst[height<=240]/best[height<=360]/best',
                 'outtmpl': str(target_dir / f"yt_audio_{video_id}.%(ext)s"),
                 'quiet': True,
                 'no_warnings': True,
                 'nocheckcertificate': True,
+                'concurrent_fragment_downloads': 4,
                 'proxy': proxy or get_proxy_url(),
                 'socket_timeout': 15,
                 'retries': 3,
+                'progress_hooks': [_ytdlp_progress_hook],
                 'extractor_args': {'youtube': {'player_client': clients}}
             }
             if eff_cookies:
@@ -674,7 +693,12 @@ def download_youtube_audio_file(
                     ydl.download([target_url])
 
                 for cand in target_dir.glob(f"yt_audio_{video_id}.*"):
-                    if cand.is_file() and cand.stat().st_size > 5000:
+                    if (
+                        not cand.name.startswith(".")
+                        and not cand.name.endswith((".part", ".ytdl"))
+                        and cand.is_file()
+                        and cand.stat().st_size > 5000
+                    ):
                         logger.info(f"YouTube audio downloaded successfully ({clients}): {cand} ({cand.stat().st_size} bytes)")
                         return cand
             except Exception as e:

@@ -1,7 +1,28 @@
+import multiprocessing
+import os
+import runpy
+import sys
+
+# Must run before importing FastAPI/backend modules so PyInstaller child `-m <module>` calls
+# (e.g. `yt_dlp`, `youtube_transcript_api`) execute cleanly instead of spawning another server.
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if getattr(sys, "frozen", False) and len(sys.argv) >= 3 and sys.argv[1] == "-m":
+        _mod_name = sys.argv[2]
+        _ffmpeg_dir = os.environ.get("FFMPEG_BIN_DIR", "").strip()
+        if _ffmpeg_dir and os.path.isdir(_ffmpeg_dir):
+            _cur_path = os.environ.get("PATH") or os.environ.get("Path") or ""
+            if _ffmpeg_dir not in _cur_path.split(os.pathsep):
+                _new_path = f"{_ffmpeg_dir}{os.pathsep}{_cur_path}" if _cur_path else _ffmpeg_dir
+                os.environ["PATH"] = _new_path
+                os.environ["Path"] = _new_path
+        sys.argv = [_mod_name, *sys.argv[3:]]
+        runpy.run_module(_mod_name, run_name="__main__", alter_sys=True)
+        sys.exit(0)
+
 import asyncio
 from contextlib import asynccontextmanager
 import logging
-import os
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -135,12 +156,20 @@ app.include_router(downloads_router)
 app.include_router(system_router)
 app.include_router(chatgpt_router)
 
-# Mount built frontend in production container if dist/ exists
+# Mount built frontend in production / desktop package if dist/ exists
+import sys
 from pathlib import Path
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
-dist_dir = Path(__file__).resolve().parent.parent / "dist"
+_env_dist = os.environ.get("CLIPDONS_DIST_DIR", "").strip()
+if _env_dist and Path(_env_dist).exists():
+    dist_dir = Path(_env_dist)
+elif getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    dist_dir = Path(sys._MEIPASS) / "dist"
+else:
+    dist_dir = Path(__file__).resolve().parent.parent / "dist"
+
 if dist_dir.exists() and (dist_dir / "index.html").exists():
     if (dist_dir / "assets").exists():
         app.mount("/assets", StaticFiles(directory=dist_dir / "assets"), name="assets")
@@ -150,14 +179,24 @@ if dist_dir.exists() and (dist_dir / "index.html").exists():
         file_candidate = dist_dir / full_path
         if full_path and file_candidate.exists() and file_candidate.is_file():
             return FileResponse(file_candidate)
-        return FileResponse(dist_dir / "index.html")
+        return FileResponse(
+            dist_dir / "index.html",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
     
-    logger.info("Cheat Clip PRO production frontend mounted from dist/.")
+    logger.info(f"ClipDons production frontend mounted from {dist_dir}.")
 else:
-    logger.info("Cheat Clip PRO backend routers mounted successfully.")
+    logger.info("ClipDons backend routers mounted successfully.")
 
 if __name__ == "__main__":
+    import multiprocessing
     import uvicorn
+
+    multiprocessing.freeze_support()
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8000"))
-    uvicorn.run("backend.main:app", host=host, port=port, reload=True)
+    is_frozen = getattr(sys, "frozen", False)
+    if is_frozen:
+        uvicorn.run(app, host=host, port=port, reload=False, log_level="info")
+    else:
+        uvicorn.run("backend.main:app", host=host, port=port, reload=True)

@@ -4,7 +4,7 @@ import { useChatGPTConnection } from './hooks/useChatGPTConnection';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { HeatmapTimeline } from './components/HeatmapTimeline';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
-import { ClipStudioSection } from './components/ClipStudioSection';
+import { ClipStudioSection, STUDIO_PREFS_KEY } from './components/ClipStudioSection';
 import { CookiesModal } from './components/CookiesModal';
 import { CookieWarningModal } from './components/CookieWarningModal';
 import { ClipTrimmerModal } from './components/ClipTrimmerModal';
@@ -13,7 +13,7 @@ import { getStoredCookies, hasStoredCookies } from './utils/cookieUtils';
 import { extractAudioFromVideoClient } from './utils/audioExtractor';
 import { renderClipClientSide, triggerBrowserDownload } from './services/clientRenderer';
 import { useLanguage } from './locales';
-import type { AnalyzeResponse, ViralClip, RenderSettings, BatchRenderProgress } from './types';
+import type { AnalyzeResponse, ViralClip, RenderSettings, BatchRenderProgress, FacecamPosition } from './types';
 
 // Declare YT global variables for TypeScript
 declare global {
@@ -23,11 +23,18 @@ declare global {
   }
 }
 
+// Helper: extract 11-char YouTube video ID for live Setup thumbnail preview
+const parseSetupYouTubeId = (raw: string): string | null => {
+  const m = raw.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+  return m ? m[1] : null;
+};
+
 export default function App() {
   const { t, language } = useLanguage();
   const [aiProvider, setAiProvider] = useState<'gemini' | 'chatgpt'>(() => localStorage.getItem('cliploop_ai_provider') === 'chatgpt' ? 'chatgpt' : 'gemini');
   const chatgpt = useChatGPTConnection(aiProvider === 'chatgpt');
-  const [analysisMode, setAnalysisMode] = useState<'regular' | 'football'>('regular');
+  const [analysisMode, setAnalysisMode] = useState<'regular' | 'football' | 'gaming'>('regular');
+  const [gamingFacecamPosition, setGamingFacecamPosition] = useState<FacecamPosition>('bottom_right');
   const footballMode = analysisMode === 'football';
   const [footballVersions, setFootballVersions] = useState<1 | 2>(1);
   const modeSuffix = footballMode ? `_mode_football_v3_${language}_versions_${footballVersions}` : '';
@@ -48,10 +55,10 @@ export default function App() {
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
   const [isDragOverVideo, setIsDragOverVideo] = useState(false);
   const videoFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [durationPref, setDurationPref] = useState<'15s' | '30s' | '60s' | 'auto'>(() => {
+  const [durationPref, setDurationPref] = useState<'15s' | '30s' | '60s' | '60plus' | 'auto'>(() => {
     const saved = localStorage.getItem('cheat_clip_duration_pref');
-    if (saved === '15s' || saved === '30s' || saved === '60s' || saved === 'auto') return saved;
-    return '30s';
+    if (saved === '15s' || saved === '30s' || saved === '60s' || saved === '60plus' || saved === 'auto') return saved;
+    return 'auto';
   });
   const effectiveDuration = footballMode ? 'auto' : durationPref;
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('cheat_clip_gemini_api_key') || '');
@@ -85,16 +92,50 @@ export default function App() {
     error?: string;
   }>>({});
   const [trimmerClip, setTrimmerClip] = useState<ViralClip | null>(null);
+  const [setupLayoutPreset, setSetupLayoutPreset] = useState<'auto' | 'fit_blur' | 'crop_11' | 'split'>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STUDIO_PREFS_KEY) || '{}');
+      if (saved.aspectRatio === '16:9') return 'fit_blur';
+      if (saved.aspectRatio === '1:1') return 'crop_11';
+      if (saved.streamerPreset === 'split_top_cam') return 'split';
+    } catch {}
+    return 'auto';
+  });
+  const [setupCaptionPreset, setSetupCaptionPreset] = useState<'viral_pop' | 'beast_punch' | 'golden_aura' | 'clean_minimal'>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STUDIO_PREFS_KEY) || '{}');
+      if (saved.captionStyle && ['viral_pop', 'beast_punch', 'golden_aura', 'clean_minimal'].includes(saved.captionStyle)) {
+        return saved.captionStyle;
+      }
+    } catch {}
+    return 'viral_pop';
+  });
+
+  const applySetupStylePreset = (layoutKey: 'auto' | 'fit_blur' | 'crop_11' | 'split', capKey: 'viral_pop' | 'beast_punch' | 'golden_aura' | 'clean_minimal') => {
+    setSetupLayoutPreset(layoutKey);
+    setSetupCaptionPreset(capKey);
+    try {
+      const prev = JSON.parse(localStorage.getItem(STUDIO_PREFS_KEY) || '{}');
+      const next = {
+        ...prev,
+        aspectRatio: layoutKey === 'fit_blur' ? '16:9' : layoutKey === 'crop_11' ? '1:1' : '9:16',
+        backgroundStyle: layoutKey === 'fit_blur' || layoutKey === 'crop_11' ? 'blurred' : prev.backgroundStyle ?? 'blurred',
+        streamerPreset: layoutKey === 'split' ? 'split_top_cam' : 'none',
+        captionStyle: capKey,
+      };
+      localStorage.setItem(STUDIO_PREFS_KEY, JSON.stringify(next));
+    } catch {}
+  };
 
   // AI model selection and custom focus prompt states
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     const saved = localStorage.getItem('cheat_clip_selected_model');
-    // Migrate retired defaults; available models are refreshed using the current API key.
-    if (saved && (/^gemini-[12]\./.test(saved) || saved.includes('vision'))) {
-      localStorage.setItem('cheat_clip_selected_model', 'gemini-3.8-flash');
-      return 'gemini-3.8-flash';
+    // If saved is 3.8 or obsolete, prefer stable gemini-2.5-flash
+    if (!saved || saved === 'gemini-3.8-flash' || saved.includes('vision') || saved.includes('1.0')) {
+      localStorage.setItem('cheat_clip_selected_model', 'gemini-2.5-flash');
+      return 'gemini-2.5-flash';
     }
-    return saved || 'gemini-3.8-flash';
+    return saved;
   });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const effectiveModel = aiProvider === 'chatgpt' ? chatgpt.model : selectedModel;
@@ -246,6 +287,71 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [viralityFilter, setViralityFilter] = useState<'all' | 'high' | 'medium' | 'marked'>('all');
   const [sortBy, setSortBy] = useState<'virality' | 'time' | 'duration' | 'marked'>('virality');
+
+  // Guided 4-Stage Workflow State (Vizard-style beginner-friendly flow)
+  const [workspaceStage, setWorkspaceStage] = useState<'home' | 'setup' | 'loading' | 'results' | 'studio'>('home');
+  const [showAdvancedSetup, setShowAdvancedSetup] = useState<boolean>(false);
+  const [showOriginalVideoDrawer, setShowOriginalVideoDrawer] = useState<boolean>(false);
+
+  const hasReadySource =
+    sourceMode === 'youtube'
+      ? Boolean(url.trim())
+      : sourceMode === 'gdrive'
+      ? Boolean(gdriveUrl.trim())
+      : Boolean(uploadedVideoFile || uploadedVideoInfo);
+
+  useEffect(() => {
+    if (showOriginalVideoDrawer && workspaceStage === 'results' && result?.video_id) {
+      const timer = setTimeout(() => {
+        initPlayer(result.video_id);
+      }, 80);
+      return () => clearTimeout(timer);
+    }
+  }, [showOriginalVideoDrawer, workspaceStage, result?.video_id]);
+
+  // Clip Layout and Dashboard View States
+  const [clipsViewMode, setClipsViewMode] = useState<'vizard' | 'carousel' | 'grid' | 'feed' | 'list'>('vizard');
+  const [dashboardLayoutMode, setDashboardLayoutMode] = useState<'full' | 'split'>('full');
+  const carouselRef = useRef<HTMLDivElement>(null);
+
+  const openStudioForClip = (clip?: ViralClip | null) => {
+    if (clip) setActiveClip(clip);
+    setWorkspaceStage('studio');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const getClipTranscriptLines = (clip: ViralClip): Array<{ time: string; text: string }> => {
+    const segs = (result?.transcript || []).filter(
+      (line) => line.end >= clip.start_time - 0.5 && line.start <= clip.end_time + 0.5
+    );
+    if (segs.length > 0) {
+      return segs.slice(0, 14).map((line) => ({
+        time: formatSeconds(Math.max(0, Math.round(line.start - clip.start_time))),
+        text: line.text.trim(),
+      })).filter((x) => x.text.length > 0);
+    }
+    const raw = (clip.transcript || '').trim();
+    if (!raw) return [];
+    const parts = raw
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const totalDur = Math.max(1, clip.end_time - clip.start_time);
+    return parts.slice(0, 12).map((text, idx) => ({
+      time: formatSeconds(Math.round((idx / Math.max(1, parts.length)) * totalDur)),
+      text,
+    }));
+  };
+
+  const scrollCarousel = (direction: 'left' | 'right') => {
+    if (carouselRef.current) {
+      const amount = 300;
+      carouselRef.current.scrollBy({
+        left: direction === 'left' ? -amount : amount,
+        behavior: 'smooth'
+      });
+    }
+  };
 
   // Assistance feature: Checklist for marked clips
   const [markedClips, setMarkedClips] = useState<Record<string, boolean>>({});
@@ -519,6 +625,11 @@ export default function App() {
             enable_face_tracking: settings.enableFaceTracking,
             streamer_preset: settings.streamerPreset,
             facecam_position: settings.facecamPosition || 'auto',
+            facecam_pan_x: settings.streamerPreset !== 'none' ? settings.facecamPanX : undefined,
+            facecam_pan_y: settings.streamerPreset !== 'none' ? settings.facecamPanY : undefined,
+            facecam_zoom: settings.streamerPreset !== 'none' ? settings.facecamZoom : undefined,
+            broll_enabled: Boolean(settings.brollEnabled),
+            broll_file_path: settings.brollFilePath || null,
             title_text: settings.titleText,
             title_prefix: settings.titlePrefix || '',
             title_suffix: settings.titleSuffix || '',
@@ -537,9 +648,30 @@ export default function App() {
             text_case: settings.textCase,
             title_text_case: settings.titleTextCase || settings.textCase,
             title_y_percent: settings.titleYPercent,
+            subtitle_x_percent: settings.subtitleXPercent !== undefined ? settings.subtitleXPercent : 50.0,
             subtitle_y_percent: settings.subtitleYPercent,
             subtitle_position_mode: settings.subtitlePositionMode || 'bottom',
             subtitle_center_y_percent: settings.subtitleCenterYPercent !== undefined ? settings.subtitleCenterYPercent : 50.0,
+            hook_template: settings.hookTemplate || 'classic',
+            hook_animation: settings.hookAnimation || 'none',
+            hook_kicker: settings.hookKicker || '',
+            hook_source: settings.hookSource || '',
+            hook_highlight_line: settings.hookHighlightLine || 'auto',
+            hook_visual_preset: settings.hookVisualPreset || 'none',
+            hook_visual_color: settings.hookVisualColor || '#A855F7',
+            enable_hook_reorder: settings.enableHookReorder !== undefined ? settings.enableHookReorder : true,
+            hook_transition: settings.hookTransition || 'fadewhite',
+            hook_transition_duration: settings.hookTransitionDuration !== undefined ? settings.hookTransitionDuration : 0.28,
+            video_motion: settings.videoMotion || 'none',
+            video_filter: settings.videoFilter || 'none',
+            video_filter_intensity: settings.videoFilterIntensity !== undefined ? settings.videoFilterIntensity : 80.0,
+            subtitle_animation: settings.subtitleAnimation || 'subtle_pop',
+            subtitle_language: settings.subtitleLanguage || transcriptLanguage || 'id',
+            subtitle_translate_to: settings.subtitleTranslateTo && settings.subtitleTranslateTo !== 'none' ? settings.subtitleTranslateTo : undefined,
+            subtitle_primary_color: settings.subtitlePrimaryColor,
+            subtitle_highlight_color: settings.subtitleHighlightColor,
+            subtitle_outline_color: settings.subtitleOutlineColor,
+            subtitle_outline_width: settings.subtitleOutlineWidth,
             // Background Music
             bgm_enabled: settings.bgmEnabled || false,
             bgm_file_path: settings.bgmFilePath || null,
@@ -560,6 +692,11 @@ export default function App() {
             watermark_opacity: settings.watermarkOpacity !== undefined ? settings.watermarkOpacity : 80.0,
             watermark_x: settings.watermarkX !== undefined ? settings.watermarkX : 90.0,
             watermark_y: settings.watermarkY !== undefined ? settings.watermarkY : 8.0,
+            // End-Card CTA Poster
+            cta_enabled: settings.ctaEnabled || false,
+            cta_poster_path: settings.ctaPosterFilePath || null,
+            cta_duration: settings.ctaDuration !== undefined ? settings.ctaDuration : 2.5,
+            cta_text: settings.ctaText || null,
             // Hardware Acceleration / Encoder
             hardware_accel: settings.hardwareAccel || 'auto',
             // Multi-Segment Merged Highlight Video
@@ -783,7 +920,7 @@ export default function App() {
           if (data.models && data.models.length > 0) {
             setAvailableModels(data.models);
             if (!data.models.includes(selectedModel) || selectedModel.includes('1.5') || selectedModel.includes('1.0')) {
-              const fallback = data.models.find((m: string) => m.includes('flash')) || data.models[0] || 'gemini-3.8-flash';
+              const fallback = data.models.find((m: string) => m.includes('flash')) || data.models[0] || 'gemini-2.5-flash';
               setSelectedModel(fallback);
               localStorage.setItem('cheat_clip_selected_model', fallback);
             }
@@ -900,7 +1037,7 @@ export default function App() {
 
           entries.push({
             video_id,
-            title: data.analysis_mode === 'football' ? `Football · ${data.title}` : data.title,
+            title: data.analysis_mode === 'football' ? `Football · ${data.title}` : data.analysis_mode === 'gaming' ? `🎮 Gaming · ${data.title}` : data.title,
             duration_pref,
             clip_count: data.clips?.length || 0,
             analyzed_at,
@@ -1028,6 +1165,8 @@ export default function App() {
 
       // Destroy any existing player immediately before state resets
       destroyPlayer();
+      setWorkspaceStage('loading');
+      setShowOriginalVideoDrawer(false);
       setLoading(true);
       setError(null);
       setResult(null);
@@ -1048,10 +1187,12 @@ export default function App() {
           setOverallProgress(100);
           setResult(data);
           setLoading(false);
+          setWorkspaceStage('results');
           setShowHistory(false);
           if (data.clips?.length > 0) setActiveClip(data.clips[0]);
-          // Force recreate the player since we destroyed it
+          // Force recreate the player when drawer is opened or immediately if available
           setTimeout(() => initPlayer(data.video_id, true), 150);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
         }, 500);
       }, 600);
     } catch (_) {
@@ -1132,10 +1273,9 @@ export default function App() {
     }
 
     // Ensure target container is rendered in the DOM before instantiating the player.
-    // If React hasn't completed mounting the dashboard yet, wait and retry.
+    // Only instantiate when Original Video Drawer is actually mounted.
     const container = document.getElementById('youtube-player-container');
     if (!container) {
-      setTimeout(() => initPlayer(videoId, forceRecreate), 100);
       return;
     }
 
@@ -1234,7 +1374,13 @@ export default function App() {
 
   const playClip = (clip: ViralClip) => {
     setActiveClip(clip);
-    handleSeek(clip.start_time);
+    setShowOriginalVideoDrawer(true);
+    setTimeout(() => {
+      if (result?.video_id && !playerRef.current && !directVideoPlayerRef.current) {
+        initPlayer(result.video_id);
+      }
+      handleSeek(clip.start_time);
+    }, 120);
 
     if (clipEndIntervalRef.current !== null) {
       clearInterval(clipEndIntervalRef.current);
@@ -1341,10 +1487,14 @@ export default function App() {
 
     // Require an API key before making any request
     if (aiProvider === 'chatgpt' && !chatgpt.ready) {
+      setWorkspaceStage('setup');
+      setShowAdvancedSetup(true);
       setError(language === 'id' ? 'Hubungkan ChatGPT dan pilih model terlebih dahulu.' : 'Connect ChatGPT and select an available model first.');
       return;
     }
     if (aiProvider === 'gemini' && !apiKey.trim()) {
+      setWorkspaceStage('setup');
+      setShowAdvancedSetup(true);
       setError(t.errors.apiKeyRequired);
       return;
     }
@@ -1390,6 +1540,8 @@ export default function App() {
     let currentVideoInfo = uploadedVideoInfo;
 
     if (sourceMode === 'upload') {
+      setWorkspaceStage('loading');
+      setShowOriginalVideoDrawer(false);
       setLoading(true);
       setError(null);
       setResult(null);
@@ -1469,6 +1621,7 @@ export default function App() {
         } catch (uploadErr: any) {
           setIsUploadingVideo(false);
           setLoading(false);
+          setWorkspaceStage('setup');
           setError(uploadErr.message || 'Failed to extract or upload audio');
           return;
         }
@@ -1493,6 +1646,8 @@ export default function App() {
         try {
           const parsedData: AnalyzeResponse = JSON.parse(cachedData);
 
+          setWorkspaceStage('loading');
+          setShowOriginalVideoDrawer(false);
           setLoading(true);
           setError(null);
           setResult(null);
@@ -1523,15 +1678,13 @@ export default function App() {
 
           setResult(parsedData);
           setLoading(false);
+          setWorkspaceStage('results');
 
           if (parsedData.clips && parsedData.clips.length > 0) {
             setActiveClip(parsedData.clips[0]);
           }
 
-          setTimeout(() => {
-            initPlayer(parsedData.video_id);
-          }, 100);
-
+          window.scrollTo({ top: 0, behavior: 'smooth' });
           return;
         } catch (e) {
           console.warn('Failed to parse cached clip data, requesting fresh analysis:', e);
@@ -1539,6 +1692,8 @@ export default function App() {
       }
     }
 
+    setWorkspaceStage('loading');
+    setShowOriginalVideoDrawer(false);
     setLoading(true);
     setError(null);
     setResult(null);
@@ -1713,17 +1868,10 @@ export default function App() {
 
       setResult(resultData);
       setLoading(false);
+      setWorkspaceStage('results');
 
       if (resultData.clips?.length > 0) setActiveClip(resultData.clips[0]);
-      setTimeout(() => initPlayer(resultData!.video_id), 100);
-
-      // Scroll smoothly to the dashboard so results are immediately visible
-      setTimeout(() => {
-        const dashboard = document.querySelector('.dashboard-grid');
-        if (dashboard) {
-          dashboard.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      }, 250);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
 
     } catch (err: any) {
       const msg = String(err?.message || '');
@@ -1744,6 +1892,7 @@ export default function App() {
         setError(msg || 'An unexpected error occurred during analysis.');
       }
       setLoading(false);
+      setWorkspaceStage('setup');
     }
   };
 
@@ -2270,7 +2419,7 @@ Transcript:
           </span>
         </button>
 
-        <div style={{ height: '1px', background: "rgba(35, 43, 57, 0.039)", margin: '0.15rem 0' }} />
+        <div style={{ height: '1px', background: "rgba(255, 255, 255, 0.06)", margin: '0.15rem 0' }} />
 
         <button
           type="button"
@@ -2470,20 +2619,101 @@ Transcript:
 
       {/* Header Area */}
       <header className="app-header">
-        <div className="header-logo">
-          <span className="cliploop-mark"><Icon name="loop" size={28} /></span>
+        <div
+          className="header-logo"
+          onClick={() => { if (!loading) setWorkspaceStage('home'); }}
+          style={{ cursor: loading ? 'default' : 'pointer' }}
+          title={language === 'id' ? 'Kembali ke Beranda' : 'Back to Home'}
+        >
+          <span className="clipdons-mark" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path
+                d="M11 6.5H18.5C25.4 6.5 30.5 11.4 30.5 18C30.5 24.6 25.4 29.5 18.5 29.5H9.5L13.5 24.5H18.2C22.4 24.5 25.3 21.8 25.3 18C25.3 14.2 22.4 11.5 18.2 11.5H11V6.5Z"
+                fill="#FFFFFF"
+              />
+              <path
+                d="M15.2 12.8C15.2 11.9 16.2 11.35 16.95 11.82L23.5 15.85C24.22 16.3 24.22 17.35 23.5 17.8L16.95 21.83C16.2 22.3 15.2 21.75 15.2 20.85V12.8Z"
+                fill="#FACC15"
+              />
+            </svg>
+          </span>
           <div>
             <div className="logo-title-row">
-              <h1 className="logo-title">ClipLoop</h1>
-
+              <h1 className="logo-title">
+                Clip<span className="logo-title-accent">Dons</span>
+              </h1>
             </div>
-            <p className="header-subtitle">Your video workspace</p>
+            <p className="header-subtitle">AI Viral Video Studio</p>
           </div>
         </div>
-        <nav className="workspace-navigation" aria-label="Workspace">
-          {history.length > 0 && <a href="#library" className="workspace-nav-link">{language === 'id' ? 'Koleksi' : 'Library'}</a>}
+
+        {/* Guided 4-Stage Step Navigation */}
+        <nav className="workspace-navigation vizard-step-nav" aria-label="Alur Kerja">
+          <button
+            type="button"
+            className={`vizard-step-pill ${workspaceStage === 'home' && !loading ? 'active' : ''}`}
+            disabled={loading}
+            onClick={() => setWorkspaceStage('home')}
+          >
+            <span className="step-num">1</span>
+            <span>{language === 'id' ? 'Mulai' : 'Start'}</span>
+          </button>
+          <span className="step-sep">›</span>
+          <button
+            type="button"
+            className={`vizard-step-pill ${workspaceStage === 'setup' && !loading ? 'active' : ''}`}
+            disabled={loading}
+            onClick={() => setWorkspaceStage('setup')}
+          >
+            <span className="step-num">2</span>
+            <span>{language === 'id' ? 'Atur Klip' : 'Setup'}</span>
+          </button>
+          <span className="step-sep">›</span>
+          <button
+            type="button"
+            className={`vizard-step-pill ${workspaceStage === 'results' && !loading ? 'active' : ''}`}
+            disabled={loading || !result}
+            onClick={() => { if (result) setWorkspaceStage('results'); }}
+          >
+            <span className="step-num">3</span>
+            <span>{language === 'id' ? 'Hasil Klip' : 'Clips'}{result?.clips?.length ? ` (${result.clips.length})` : ''}</span>
+          </button>
+          <span className="step-sep">›</span>
+          <button
+            type="button"
+            className={`vizard-step-pill ${workspaceStage === 'studio' && !loading ? 'active' : ''}`}
+            disabled={loading || !result || !result.clips?.length}
+            onClick={() => { if (result?.clips?.length) openStudioForClip(activeClip || result.clips[0]); }}
+          >
+            <span className="step-num">4</span>
+            <span>{language === 'id' ? 'Studio Edit' : 'Studio'}</span>
+          </button>
         </nav>
-        <div className="header-nav" style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+
+        <div className="header-nav" style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+          {(() => {
+            const aiReady = aiProvider === 'chatgpt' ? chatgpt.ready : Boolean(apiKey.trim());
+            return (
+              <button
+                type="button"
+                className={`ai-status-pill ${aiReady ? 'ready' : 'needs-key'}`}
+                disabled={loading}
+                onClick={() => {
+                  setWorkspaceStage('setup');
+                  setShowAdvancedSetup(true);
+                }}
+                title={language === 'id' ? 'Atur AI Engine & API Key' : 'Configure AI Engine & API Key'}
+              >
+                <span>{aiReady ? '🤖' : '⚠️'}</span>
+                <span>
+                  {aiProvider === 'chatgpt'
+                    ? (chatgpt.ready ? 'ChatGPT Siap' : 'Hubungkan ChatGPT')
+                    : (apiKey.trim() ? 'Gemini Siap' : 'Isi API Key')}
+                </span>
+              </button>
+            );
+          })()}
+
           <button
             type="button"
             className="cookie-header-btn"
@@ -2493,15 +2723,15 @@ Transcript:
               fontSize: '0.8rem',
               fontWeight: 600,
               borderRadius: '8px',
-              background: hasCookies ? 'rgba(34, 197, 94, 0.15)' : "rgba(35, 43, 57, 0.028)",
-              border: hasCookies ? '1px solid rgba(34, 197, 94, 0.45)' : "1px solid rgba(35, 43, 57, 0.055)",
+              background: hasCookies ? 'rgba(34, 197, 94, 0.15)' : "rgba(255, 255, 255, 0.06)",
+              border: hasCookies ? '1px solid rgba(34, 197, 94, 0.45)' : "1px solid rgba(255, 255, 255, 0.06)",
               color: hasCookies ? "#18865b" : 'var(--text-secondary)',
               display: 'flex',
               alignItems: 'center',
               gap: '0.45rem',
               cursor: 'pointer',
               transition: 'all 0.2s ease',
-              boxShadow: hasCookies ? "none" : 'none'
+              boxShadow: 'none'
             }}
             title={hasCookies ? t.header.cookiesTooltipActive : t.header.cookiesTooltipSetup}
           >
@@ -2524,33 +2754,278 @@ Transcript:
         </div>
       </header>
 
-      <div className="workspace-intro">
-        <span className="workspace-eyebrow">{language === 'id' ? 'RUANG KREASI' : 'YOUR WORKSPACE'}</span>
-        <h2>{language === 'id' ? 'Momen terbaik. Cerita baru.' : 'Great moments. New stories.'}</h2>
-        <p>{language === 'id' ? 'Temukan, edit, dan rangkai momen favoritmu menjadi video yang siap dibagikan.' : 'Find your best moments. Make them yours. Share something worth watching.'}</p>
-      </div>
-      {/* Main Form controls panel */}
-      <section id="create" className="glass-panel create-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-        <div className="panel-heading"><div><h2>{language === 'id' ? 'Proyek baru' : 'New project'}</h2><p>{language === 'id' ? 'Mulai dari sebuah video.' : 'Start with a video.'}</p></div><span className="quiet-badge">{language === 'id' ? 'Bantuan AI' : 'AI assisted'}</span></div>
+      {/* STAGE 1: BEGINNER-FRIENDLY HERO HOME SCREEN (Vizard Flow) */}
+      {workspaceStage === 'home' && !loading && (
+        <section className="vizard-hero-section">
+          <div className="vizard-hero-badge">
+            <span>✨</span>
+            <span>{language === 'id' ? 'Alur Mudah Untuk Pemula · 3 Langkah Jadi' : 'Beginner Friendly · Ready in 3 Steps'}</span>
+          </div>
+          <h2 className="vizard-hero-title">
+            {language === 'id' ? 'Ubah Video Panjang Jadi Klip Viral' : 'Turn Long Videos into Viral Clips'}
+          </h2>
+          <p className="vizard-hero-subtitle">
+            {language === 'id'
+              ? 'Cukup tempel link YouTube / Google Drive atau upload video. AI otomatis memilih momen paling seru, hook pembuka, dan subtitle viral.'
+              : 'Paste a YouTube / Google Drive link or upload a video. AI finds the best viral hooks and captions automatically.'}
+          </p>
+
+          <div className="vizard-hero-card">
+            <div className="vizard-source-pills">
+              <button
+                type="button"
+                className={`vizard-src-pill ${sourceMode === 'youtube' ? 'active' : ''}`}
+                onClick={() => { setSourceMode('youtube'); setError(null); }}
+              >
+                <Icon name="video" size={15} />
+                <span>YouTube</span>
+              </button>
+              <button
+                type="button"
+                className={`vizard-src-pill ${sourceMode === 'gdrive' ? 'active' : ''}`}
+                onClick={() => { setSourceMode('gdrive'); setAnalysisMode('regular'); setError(null); }}
+              >
+                <Icon name="cloud" size={15} />
+                <span>Google Drive</span>
+              </button>
+              <button
+                type="button"
+                className={`vizard-src-pill ${sourceMode === 'upload' ? 'active' : ''}`}
+                onClick={() => { setSourceMode('upload'); setAnalysisMode('regular'); setError(null); }}
+              >
+                <Icon name="upload" size={15} />
+                <span>{language === 'id' ? 'Upload File' : 'Upload File'}</span>
+              </button>
+            </div>
+
+            {sourceMode === 'youtube' && (
+              <div className="vizard-input-pill-row">
+                <input
+                  type="text"
+                  className="vizard-hero-input"
+                  placeholder={t.form.urlPlaceholder}
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && url.trim()) {
+                      e.preventDefault();
+                      const needsKey = (aiProvider === 'gemini' && !apiKey.trim()) || (aiProvider === 'chatgpt' && !chatgpt.ready);
+                      if (needsKey) setShowAdvancedSetup(true);
+                      setWorkspaceStage('setup');
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="vizard-hero-cta"
+                  disabled={!url.trim()}
+                  onClick={() => {
+                    const needsKey = (aiProvider === 'gemini' && !apiKey.trim()) || (aiProvider === 'chatgpt' && !chatgpt.ready);
+                    if (needsKey) setShowAdvancedSetup(true);
+                    setWorkspaceStage('setup');
+                  }}
+                >
+                  <span>{language === 'id' ? 'Dapatkan Klip' : 'Get Clips'}</span>
+                  <span>→</span>
+                </button>
+              </div>
+            )}
+
+            {sourceMode === 'gdrive' && (
+              <div className="vizard-input-pill-row">
+                <input
+                  type="text"
+                  className="vizard-hero-input"
+                  placeholder={t.form.gdriveUrlPlaceholder}
+                  value={gdriveUrl}
+                  onChange={(e) => setGdriveUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && gdriveUrl.trim()) {
+                      e.preventDefault();
+                      const needsKey = (aiProvider === 'gemini' && !apiKey.trim()) || (aiProvider === 'chatgpt' && !chatgpt.ready);
+                      if (needsKey) setShowAdvancedSetup(true);
+                      setWorkspaceStage('setup');
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="vizard-hero-cta"
+                  disabled={!gdriveUrl.trim()}
+                  onClick={() => {
+                    const needsKey = (aiProvider === 'gemini' && !apiKey.trim()) || (aiProvider === 'chatgpt' && !chatgpt.ready);
+                    if (needsKey) setShowAdvancedSetup(true);
+                    setWorkspaceStage('setup');
+                  }}
+                >
+                  <span>{language === 'id' ? 'Dapatkan Klip' : 'Get Clips'}</span>
+                  <span>→</span>
+                </button>
+              </div>
+            )}
+
+            {sourceMode === 'upload' && (
+              <div style={{ width: '100%' }}>
+                <input
+                  type="file"
+                  accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v"
+                  id="hero-upload-input"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      setUploadedVideoFile(file);
+                      setUploadedVideoInfo(null);
+                      setError(null);
+                      const needsKey = (aiProvider === 'gemini' && !apiKey.trim()) || (aiProvider === 'chatgpt' && !chatgpt.ready);
+                      if (needsKey) setShowAdvancedSetup(true);
+                      setWorkspaceStage('setup');
+                    }
+                  }}
+                />
+                {!uploadedVideoFile && !uploadedVideoInfo ? (
+                  <label htmlFor="hero-upload-input" className="vizard-upload-dropzone">
+                    <Icon name="upload" size={24} />
+                    <span>{t.form.dropVideoTitle}</span>
+                    <small>{t.form.dropVideoSubtitle}</small>
+                  </label>
+                ) : (
+                  <div className="vizard-input-pill-row" style={{ padding: '10px 14px' }}>
+                    <span style={{ flex: 1, fontWeight: 600, fontSize: '0.9rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      📁 {uploadedVideoFile?.name || uploadedVideoInfo?.filename}
+                    </span>
+                    <button
+                      type="button"
+                      className="vizard-hero-cta"
+                      onClick={() => setWorkspaceStage('setup')}
+                    >
+                      <span>{language === 'id' ? 'Lanjut Atur Klip →' : 'Continue →'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="vizard-hero-hints">
+              <span>⚡ {language === 'id' ? 'Langkah berikutnya: pilih bahasa, gaya & subtitle.' : 'Next step: choose language, template & caption style.'}</span>
+              {hasReadySource && (
+                <button
+                  type="button"
+                  className="vizard-fast-link"
+                  onClick={() => handleAnalyze()}
+                >
+                  {language === 'id' ? 'Atau langsung generate sekarang ▸' : 'Or generate immediately ▸'}
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* STAGE 2: FOCUSED SETUP SCREEN */}
+      {workspaceStage === 'setup' && !loading && (
+      <section id="create" className="glass-panel create-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
+        <div className="panel-heading">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="vizard-back-btn"
+              onClick={() => setWorkspaceStage('home')}
+            >
+              ← {language === 'id' ? 'Ganti Video' : 'Back'}
+            </button>
+            <div>
+              <h2>{language === 'id' ? 'Langkah 2: Atur Gaya & Bahasa Klip' : 'Step 2: Clip Setup'}</h2>
+              <p>{language === 'id' ? 'Pilih jenis video, bahasa subtitle, dan tampilan favorit sebelum AI mulai bekerja.' : 'Choose mode, language, and visual layout before AI generates clips.'}</p>
+            </div>
+          </div>
+          <span className="quiet-badge">{language === 'id' ? '✨ Bantuan AI' : '✨ AI assisted'}</span>
+        </div>
         <form onSubmit={handleAnalyze} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+          <div className="create-setup-split">
+            <div className="create-setup-main">
           <fieldset className="clip-mode-fieldset" disabled={loading} style={{ border: 0, padding: 0, margin: 0 }}>
             <legend style={{ fontWeight: 600, marginBottom: '0.65rem' }}>{language === 'id' ? 'Mode Klip' : 'Clip Mode'}</legend>
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-              {(['regular', 'football'] as const).map(mode => (
+              {(['regular', 'gaming', 'football'] as const).map(mode => (
                 <button key={mode} type="button" aria-pressed={analysisMode === mode}
                   className={`source-tab-btn ${analysisMode === mode ? 'active' : ''}`}
-                  style={{ padding: '0.7rem 1.2rem', borderRadius: '10px', cursor: 'pointer', fontWeight: 600, color: analysisMode === mode ? "var(--text-primary)" : 'var(--text-secondary)', background: analysisMode === mode ? 'rgba(16,185,129,0.2)' : "rgba(35, 43, 57, 0.017)", border: analysisMode === mode ? "1px solid #18865b" : '1px solid var(--border-color)' }}
+                  style={{
+                    padding: '0.7rem 1.2rem',
+                    borderRadius: '10px',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    color: analysisMode === mode ? "var(--text-primary)" : 'var(--text-secondary)',
+                    background: analysisMode === mode
+                      ? (mode === 'gaming' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(16,185,129,0.2)')
+                      : "rgba(255, 255, 255, 0.03)",
+                    border: analysisMode === mode
+                      ? (mode === 'gaming' ? '1px solid #0284c7' : '1px solid #18865b')
+                      : '1px solid var(--border-color)'
+                  }}
                   onClick={() => { setAnalysisMode(mode); setError(null); if (mode === 'football') setSourceMode('youtube'); }}>
-                  {mode === 'football' ? (language === 'id' ? ' Sepak Bola' : ' Football') : (language === 'id' ? 'Reguler' : 'Regular')}
+                  {mode === 'football'
+                    ? (language === 'id' ? '⚽ Sepak Bola' : '⚽ Football')
+                    : mode === 'gaming'
+                    ? (language === 'id' ? '🎮 Mode Gaming' : '🎮 Gaming Mode')
+                    : (language === 'id' ? 'Reguler' : 'Regular')}
                 </button>
               ))}
             </div>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.65rem', lineHeight: 1.5 }}>
-              {footballMode
+              {analysisMode === 'football'
                 ? (language === 'id' ? 'Semua gol dalam satu highlight. Maksimal 3 menit per video.' : 'All goals in one highlight. Maximum three minutes per video.')
+                : analysisMode === 'gaming'
+                ? (language === 'id' ? '🎮 Mode Gaming: Otomatis mendeteksi momen reaksi streamer, teriakan, clutch & momen lucu. Klip langsung diset ke format Atas Webcam + Bawah Gameplay!' : '🎮 Gaming Mode: Finds high-energy streamer reactions, screams, clutch plays & fails. Auto-presets Top Webcam + Bottom Gameplay layout!')
                 : (language === 'id' ? 'Temukan percakapan, kutipan, dan cerita yang layak dibagikan.' : 'Find conversations, quotes, and interesting moments as usual.')}
             </p>
 
+            {analysisMode === 'gaming' && (
+              <div style={{ marginTop: '0.75rem', background: 'rgba(56, 189, 248, 0.07)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '10px', padding: '0.85rem 1rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.45rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600, fontSize: '0.84rem', color: '#0284c7' }}>
+                    <span>🎮</span>
+                    <span>{language === 'id' ? 'Posisi Webcam Streamer di Video Asli:' : 'Streamer Webcam Position in Source Video:'}</span>
+                  </div>
+                  <span style={{ fontSize: '0.72rem', background: 'rgba(2, 132, 199, 0.15)', color: '#0284c7', padding: '0.15rem 0.5rem', borderRadius: '4px', fontWeight: 600 }}>
+                    {gamingFacecamPosition === 'auto' ? 'AI AUTO' : gamingFacecamPosition.toUpperCase().replace('_', '-')}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  {[
+                    { id: 'bottom_right', label: language === 'id' ? '↘️ Kanan Bawah (Windah/Speed)' : '↘️ Bottom-Right' },
+                    { id: 'bottom_left', label: language === 'id' ? '↙️ Kiri Bawah' : '↙️ Bottom-Left' },
+                    { id: 'top_right', label: language === 'id' ? '↗️ Kanan Atas' : '↗️ Top-Right' },
+                    { id: 'top_left', label: language === 'id' ? '↖️ Kiri Atas' : '↖️ Top-Left' },
+                    { id: 'auto', label: language === 'id' ? '🤖 Otomatis (Deteksi AI)' : '🤖 Auto (AI Detect)' },
+                  ].map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`pill-btn ${gamingFacecamPosition === opt.id ? 'active' : ''}`}
+                      onClick={() => setGamingFacecamPosition(opt.id as FacecamPosition)}
+                      style={{
+                        fontSize: '0.76rem',
+                        padding: '0.35rem 0.75rem',
+                        cursor: 'pointer',
+                        borderRadius: '6px',
+                        border: gamingFacecamPosition === opt.id ? '1px solid #0284c7' : '1px solid var(--border-color)',
+                        background: gamingFacecamPosition === opt.id ? 'rgba(56, 189, 248, 0.25)' : 'transparent',
+                        color: gamingFacecamPosition === opt.id ? 'var(--text-primary)' : 'var(--text-secondary)',
+                        fontWeight: gamingFacecamPosition === opt.id ? 600 : 400
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', margin: '0.5rem 0 0 0', lineHeight: 1.45 }}>
+                  {language === 'id'
+                    ? '✨ Output video otomatis di-split vertikal 9:16: Bagian ATAS memotong webcam streamer (1080×810), bagian BAWAH menampilkan layar gameplay (1080×1110).'
+                    : '✨ Output video will automatically split vertical 9:16: TOP crops streamer webcam (1080×810), BOTTOM displays gameplay (1080×1110).'}
+                </p>
+              </div>
+            )}
           </fieldset>
           {/* Source Selector Tabs: YouTube vs Google Drive vs Upload Video File */}
           <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.25rem', flexWrap: 'wrap' }}>
@@ -2569,8 +3044,8 @@ Transcript:
                 gap: '0.5rem',
                 padding: '0.55rem 1.1rem',
                 borderRadius: '10px',
-                border: sourceMode === 'youtube' ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(35, 43, 57, 0.044)",
-                background: sourceMode === 'youtube' ? "var(--bg-surface-hover)" : "rgba(35, 43, 57, 0.017)",
+                border: sourceMode === 'youtube' ? "1px solid rgba(56, 189, 248, 0.18)" : "1px solid rgba(255, 255, 255, 0.06)",
+                background: sourceMode === 'youtube' ? "var(--bg-surface-hover)" : "rgba(255, 255, 255, 0.03)",
                 color: sourceMode === 'youtube' ? "var(--text-primary)" : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: 600,
@@ -2599,8 +3074,8 @@ Transcript:
                 gap: '0.5rem',
                 padding: '0.55rem 1.1rem',
                 borderRadius: '10px',
-                border: sourceMode === 'gdrive' ? '1px solid rgba(16, 185, 129, 0.45)' : "1px solid rgba(35, 43, 57, 0.044)",
-                background: sourceMode === 'gdrive' ? "var(--bg-surface-hover)" : "rgba(35, 43, 57, 0.017)",
+                border: sourceMode === 'gdrive' ? '1px solid rgba(16, 185, 129, 0.45)' : "1px solid rgba(255, 255, 255, 0.06)",
+                background: sourceMode === 'gdrive' ? "var(--bg-surface-hover)" : "rgba(255, 255, 255, 0.03)",
                 color: sourceMode === 'gdrive' ? "var(--text-primary)" : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: 600,
@@ -2629,8 +3104,8 @@ Transcript:
                 gap: '0.5rem',
                 padding: '0.55rem 1.1rem',
                 borderRadius: '10px',
-                border: sourceMode === 'upload' ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(35, 43, 57, 0.044)",
-                background: sourceMode === 'upload' ? "var(--bg-surface-hover)" : "rgba(35, 43, 57, 0.017)",
+                border: sourceMode === 'upload' ? "1px solid rgba(56, 189, 248, 0.18)" : "1px solid rgba(255, 255, 255, 0.06)",
+                background: sourceMode === 'upload' ? "var(--bg-surface-hover)" : "rgba(255, 255, 255, 0.03)",
                 color: sourceMode === 'upload' ? "var(--text-primary)" : 'var(--text-secondary)',
                 cursor: 'pointer',
                 fontWeight: 600,
@@ -2646,79 +3121,37 @@ Transcript:
 
           {/* YouTube input mode */}
           {sourceMode === 'youtube' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', width: '100%' }}>
-              <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.urlLabel}</label>
-              <div className="form-main-input-row" style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
-                <input
-                  id="youtube-url-input"
-                  type="text"
-                  className="form-input"
-                  style={{ flex: 1 }}
-                  placeholder={t.form.urlPlaceholder}
-                  value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  disabled={loading}
-                  required={sourceMode === 'youtube'}
-                />
-                <button
-                  id="analyze-btn"
-                  type="submit"
-                  className="glowing-btn"
-                  disabled={loading || !url.trim()}
-                  style={{ height: '48px', padding: '0 2.5rem', flexShrink: 0 }}
-                >
-                  {loading ? (
-                    <>
-                      <Icon name="loader" className="spinner-icon" />
-                      {t.form.processing}
-                    </>
-                  ) : (
-                    <>
-                      <Icon name="play" />
-                      {t.form.hackClips}
-                    </>
-                  )}
-                </button>
-              </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', width: '100%' }}>
+              <label style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.urlLabel}</label>
+              <input
+                id="youtube-url-input"
+                type="text"
+                className="form-input"
+                style={{ width: '100%' }}
+                placeholder={t.form.urlPlaceholder}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                disabled={loading}
+                required={sourceMode === 'youtube'}
+              />
             </div>
           )}
 
           {/* Google Drive input mode */}
           {sourceMode === 'gdrive' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', width: '100%' }}>
-              <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.gdriveUrlLabel}</label>
-              <div className="form-main-input-row" style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
-                <input
-                  id="gdrive-url-input"
-                  type="text"
-                  className="form-input"
-                  style={{ flex: 1 }}
-                  placeholder={t.form.gdriveUrlPlaceholder}
-                  value={gdriveUrl}
-                  onChange={(e) => setGdriveUrl(e.target.value)}
-                  disabled={loading}
-                  required={sourceMode === 'gdrive'}
-                />
-                <button
-                  id="analyze-gdrive-btn"
-                  type="submit"
-                  className="glowing-btn"
-                  disabled={loading || !gdriveUrl.trim()}
-                  style={{ height: '48px', padding: '0 2.5rem', flexShrink: 0 }}
-                >
-                  {loading ? (
-                    <>
-                      <Icon name="loader" className="spinner-icon" />
-                      {t.form.processing}
-                    </>
-                  ) : (
-                    <>
-                      <Icon name="play" />
-                      {t.form.hackClips}
-                    </>
-                  )}
-                </button>
-              </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', width: '100%' }}>
+              <label style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.gdriveUrlLabel}</label>
+              <input
+                id="gdrive-url-input"
+                type="text"
+                className="form-input"
+                style={{ width: '100%' }}
+                placeholder={t.form.gdriveUrlPlaceholder}
+                value={gdriveUrl}
+                onChange={(e) => setGdriveUrl(e.target.value)}
+                disabled={loading}
+                required={sourceMode === 'gdrive'}
+              />
               <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', lineHeight: 1.3, fontWeight: 400 }}><Icon name="info" />{t.form.gdriveNotice}
               </span>
             </div>
@@ -2768,8 +3201,8 @@ Transcript:
                     gap: '0.85rem',
                     padding: '2.5rem 1.5rem',
                     borderRadius: '14px',
-                    border: isDragOverVideo ? "2px dashed var(--primary)" : "2px dashed rgba(35, 43, 57, 0.083)",
-                    background: isDragOverVideo ? "rgba(32, 109, 230, 0.12)" : "rgba(35, 43, 57, 0.011)",
+                    border: isDragOverVideo ? "2px dashed var(--primary)" : "2px dashed rgba(255, 255, 255, 0.09)",
+                    background: isDragOverVideo ? "rgba(56, 189, 248, 0.12)" : "rgba(255, 255, 255, 0.03)",
                     cursor: 'pointer',
                     transition: 'all 0.25s ease'
                   }}
@@ -2778,7 +3211,7 @@ Transcript:
                     width: '56px',
                     height: '56px',
                     borderRadius: '50%',
-                    background: "rgba(32, 109, 230, 0.15)",
+                    background: "rgba(56, 189, 248, 0.15)",
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -2801,8 +3234,8 @@ Transcript:
                       marginTop: '0.25rem',
                       padding: '0.45rem 1.2rem',
                       borderRadius: '8px',
-                      background: "rgba(32, 109, 230, 0.18)",
-                      border: "1px solid rgba(32, 109, 230, 0.18)",
+                      background: "rgba(56, 189, 248, 0.18)",
+                      border: "1px solid rgba(56, 189, 248, 0.18)",
                       color: "var(--text-primary)",
                       fontSize: '0.82rem',
                       fontWeight: 600
@@ -2818,8 +3251,8 @@ Transcript:
                   justifyContent: 'space-between',
                   padding: '1.25rem 1.5rem',
                   borderRadius: '12px',
-                  background: "rgba(32, 109, 230, 0.08)",
-                  border: "1px solid rgba(32, 109, 230, 0.18)",
+                  background: "rgba(56, 189, 248, 0.08)",
+                  border: "1px solid rgba(56, 189, 248, 0.18)",
                   flexWrap: 'wrap',
                   gap: '1rem'
                 }}>
@@ -2828,7 +3261,7 @@ Transcript:
                       width: '44px',
                       height: '44px',
                       borderRadius: '10px',
-                      background: "rgba(32, 109, 230, 0.18)",
+                      background: "rgba(56, 189, 248, 0.18)",
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -2873,8 +3306,8 @@ Transcript:
                       style={{
                         padding: '0.5rem 1rem',
                         borderRadius: '8px',
-                        background: "rgba(35, 43, 57, 0.028)",
-                        border: "1px solid rgba(35, 43, 57, 0.055)",
+                        background: "rgba(255, 255, 255, 0.06)",
+                        border: "1px solid rgba(255, 255, 255, 0.06)",
                         color: 'var(--text-secondary)',
                         fontSize: '0.8rem',
                         fontWeight: 600,
@@ -2913,131 +3346,43 @@ Transcript:
             </div>
           )}
 
-          <div className="form-settings-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.5rem' }}>
-            {/* Card 1: AI Engine Configuration */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: '12px', background: "rgba(35, 43, 57, 0.011)", border: "1px solid rgba(35, 43, 57, 0.022)" }}>
-              <h3 style={{ fontSize: '0.9rem', color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}><Icon name="info" />{t.form.aiSettingsTitle}
-              </h3>
-              
-              <label className="ai-provider-label">
-                <span>{language === 'id' ? 'Penyedia AI' : 'AI provider'}</span>
-                <select id="ai-provider" className="form-input" value={aiProvider} disabled={loading}
-                  onChange={event => {
-                    const value = event.target.value as 'gemini' | 'chatgpt';
-                    setAiProvider(value); localStorage.setItem('cliploop_ai_provider', value); setError(null);
-                  }}>
-                  <option value="gemini">Google Gemini</option>
-                  <option value="chatgpt">ChatGPT</option>
-                </select>
-              </label>
-              {aiProvider === 'chatgpt' && <ChatGPTConnection connection={chatgpt} language={language} disabled={loading} />}
-              {/* Gemini API key */}
-              {aiProvider === 'gemini' && <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  <span>
-                    {t.form.apiKeyLabel}
-                    <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 700, color: "#c53b3b", background: "rgba(32, 109, 230, 0.12)", border: "1px solid rgba(32, 109, 230, 0.18)", borderRadius: '4px', padding: '0.1rem 0.35rem', letterSpacing: '0.04em' }}>{t.form.apiKeyRequired}</span>
+          {/* Essential Beginner Card: Bahasa Video + Durasi + Jumlah Klip */}
+          {!footballMode && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem', padding: '1.15rem', borderRadius: '14px', background: "rgba(255, 255, 255, 0.03)", border: "1px solid rgba(255, 255, 255, 0.07)" }}>
+              {/* Language Row */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', paddingBottom: '0.9rem', borderBottom: '1px solid var(--border-color)' }}>
+                <div>
+                  <label style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <Icon name="globe" />
+                    <span>{t.form.transcriptLanguage}</span>
+                  </label>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    {t.form.transcriptLanguageHint}
                   </span>
-                  <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                    <a
-                      href="https://aistudio.google.com/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ color: 'var(--primary)', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)' }}
-                      className="action-link-btn"
-                    ><Icon name="key" />{t.form.getFreeKey}
-                    </a>
-                    <span style={{ color: "rgba(29, 32, 39, 0.55)", fontSize: '0.75rem' }}>|</span>
-                    <span
-                      onClick={() => setShowApiKey(!showApiKey)}
-                      style={{ cursor: 'pointer', color: 'var(--primary)', fontSize: '0.75rem' }}
-                    >
-                      {showApiKey ? t.form.hideKey : t.form.showKey}
-                    </span>
-                  </div>
-                </label>
-                <input
-                  id="gemini-key-input"
-                  type={showApiKey ? 'text' : 'password'}
-                  className={`form-input${!apiKey.trim() ? ' input-error-highlight' : ''}`}
-                  placeholder={t.form.apiKeyPlaceholder}
-                  value={apiKey}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setApiKey(val);
-                    localStorage.setItem('cheat_clip_gemini_api_key', val);
-                    if (val.trim()) setError(null);
-                  }}
-                  disabled={loading}
-                  style={{ height: '42px' }}
-                />
-                {!apiKey.trim() && (
-                  <span style={{ fontSize: '0.75rem', color: "#c53b3b", display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                    <Icon name="settings" />
-                    {t.form.apiKeyErrorHint}
-                  </span>
-                )}
-              </div>}
-
-              {/* AI Model Selection */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '1rem' }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1, minWidth: 0 }}>
-                <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  <span>{t.form.aiModelLabel}</span>
-                  {(aiProvider === 'chatgpt' ? chatgpt.loadingModels : loadingModels) && (
-                    <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}><Icon name="clock" />{t.form.fetchingModels}
-                    </span>
-                  )}
-                </label>
-                <select
-                  className="form-input"
-                  value={effectiveModel}
-                  onChange={(e) => {
-                    if (aiProvider === 'chatgpt') { chatgpt.chooseModel(e.target.value); return; }
-                    setSelectedModel(e.target.value);
-                    localStorage.setItem('cheat_clip_selected_model', e.target.value);
-                  }}
-                  disabled={loading || (aiProvider === 'chatgpt' && (chatgpt.loadingModels || !chatgpt.models.length))}
-                  style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: "rgba(35, 43, 57, 0.017)", border: '1px solid var(--border-color)', borderRadius: '8px' }}
-                >
-                  {aiProvider === 'chatgpt' ? (
-                    chatgpt.models.length ? chatgpt.models.map(item => <option key={item.slug} value={item.slug}>{item.display_name}</option>) :
-                    <option value="">{language === 'id' ? 'Hubungkan akun untuk melihat model' : 'Connect an account to see models'}</option>
-                  ) : availableModels.length > 0 ? (
-                    availableModels.map((m) => (
-                      <option key={m} value={m} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>
-                        {m}
-                      </option>
-                    ))
-                  ) : (
-                    <>
-                      <option value="gemini-3.8-flash" style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>gemini-3.8-flash</option>
-                    </>
-                  )}
-                </select>
-                  </div>
-                  {footballMode && <label htmlFor="football-versions" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1, minWidth: 0, fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                    <span>{language === 'id' ? 'Jumlah Video Hasil' : 'Output Videos'}</span>
-                    <select id="football-versions" className="form-input" value={footballVersions}
-                      disabled={loading}
-                      onChange={event => setFootballVersions(Number(event.target.value) as 1 | 2)}
-                      style={{ padding: '0.6rem 0.75rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: "rgba(35, 43, 57, 0.017)", border: '1px solid var(--border-color)', borderRadius: '8px' }}>
-                      <option value={1} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>{language === 'id' ? '1 — Lengkap' : '1 — Full'}</option>
-                      <option value={2} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>{language === 'id' ? '2 — Lengkap + Ringkas' : '2 — Full + Compact'}</option>
-                    </select>
-                  </label>}
                 </div>
-                <details className="setup-help"><summary>{language === 'id' ? 'Tentang model AI' : 'About AI models'}</summary>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem' }}><Icon name="info" />{aiProvider === 'chatgpt' ? (language === 'id' ? 'Model mengikuti akses akun ChatGPT. Sepak bola dianalisis melalui gambar bertimestamp dan transkrip lokal; video perlu diunduh terlebih dahulu.' : 'Models depend on ChatGPT account access. Football uses timestamped images and a local transcript; the video must first be downloaded.') : <><strong>{t.form.resilienceTip}</strong> {t.form.resilienceDesc}</>}
-                </span></details>
+                <div className="duration-selector" style={{ maxWidth: '300px' }}>
+                  <button
+                    type="button"
+                    className={`duration-btn ${transcriptLanguage === 'id' ? 'active' : ''}`}
+                    onClick={() => {
+                      setTranscriptLanguage('id');
+                      localStorage.setItem('cheat_clip_transcript_language', 'id');
+                    }}
+                    disabled={loading}
+                  >🇮🇩 {t.form.langIndonesian}
+                  </button>
+                  <button
+                    type="button"
+                    className={`duration-btn ${transcriptLanguage === 'en' ? 'active' : ''}`}
+                    onClick={() => {
+                      setTranscriptLanguage('en');
+                      localStorage.setItem('cheat_clip_transcript_language', 'en');
+                    }}
+                    disabled={loading}
+                  >🇬🇧 {t.form.langEnglish}
+                  </button>
+                </div>
               </div>
-            </div>
-
-            {/* Card 2: Clip Parameters & Focus */}
-            {!footballMode && <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: '12px', background: "rgba(35, 43, 57, 0.011)", border: "1px solid rgba(35, 43, 57, 0.022)" }}>
-              <h3 style={{ fontSize: '0.9rem', color: 'var(--secondary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}><Icon name="info" />{t.form.clipCustomizationTitle}
-              </h3>
 
               {/* Preferred Duration Selector */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -3078,6 +3423,17 @@ Transcript:
                   </button>
                   <button
                     type="button"
+                    className={`duration-btn ${durationPref === '60plus' ? 'active' : ''}`}
+                    onClick={() => {
+                      setDurationPref('60plus');
+                      localStorage.setItem('cheat_clip_duration_pref', '60plus');
+                    }}
+                    disabled={loading}
+                  >
+                    {t.form.dur60Plus}
+                  </button>
+                  <button
+                    type="button"
                     className={`duration-btn ${durationPref === 'auto' ? 'active' : ''}`}
                     onClick={() => {
                       setDurationPref('auto');
@@ -3090,6 +3446,10 @@ Transcript:
                 </div>
                 {durationPref === 'auto' && (
                   <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem' }}><Icon name="info" />{t.form.durAutoTip}
+                  </span>
+                )}
+                {durationPref === '60plus' && (
+                  <span style={{ fontSize: '0.72rem', color: '#7dd3fc', lineHeight: 1.3, marginTop: '0.1rem' }}><Icon name="info" />{t.form.dur60PlusTip}
                   </span>
                 )}
               </div>
@@ -3111,7 +3471,7 @@ Transcript:
               </div>
 
               {/* Target Clip Count Selector & Slider */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '0.25rem' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
                     {t.form.targetClipCount}
@@ -3120,8 +3480,8 @@ Transcript:
                     fontSize: '0.8rem',
                     fontWeight: 700,
                     color: 'var(--secondary)',
-                    background: "rgba(32, 109, 230, 0.12)",
-                    border: "1px solid rgba(32, 109, 230, 0.18)",
+                    background: "rgba(56, 189, 248, 0.12)",
+                    border: "1px solid rgba(56, 189, 248, 0.18)",
                     borderRadius: '6px',
                     padding: '0.1rem 0.5rem'
                   }}>
@@ -3129,7 +3489,6 @@ Transcript:
                   </span>
                 </div>
 
-                {/* Auto vs Custom Count Option Buttons */}
                 <div className="duration-selector" id="clip-count-mode-group">
                   <button
                     type="button"
@@ -3174,7 +3533,7 @@ Transcript:
                           flex: 1,
                           height: '6px',
                           borderRadius: '3px',
-                          background: "rgba(35, 43, 57, 0.055)",
+                          background: "rgba(255, 255, 255, 0.06)",
                           outline: 'none',
                           cursor: 'pointer',
                           accentColor: 'var(--secondary)'
@@ -3190,190 +3549,487 @@ Transcript:
                   </span>
                 )}
               </div>
-            </div>}
-          </div>
-
-          {/* Subtitles Source Section */}
-          {!footballMode && <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>
-            <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.subtitlesSource}</label>
-            <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', cursor: 'pointer' }}>
-                <input
-                  type="radio"
-                  name="subtitlesSource"
-                  checked={subtitlesSource === 'youtube'}
-                  onChange={() => setSubtitlesSource('youtube')}
-                  style={{ accentColor: 'var(--primary)' }}
-                  disabled={loading}
-                />
-                {sourceMode === 'youtube' ? t.form.autoFetchYoutube : t.form.autoTranscript}
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', cursor: 'pointer' }}>
-                <input
-                  type="radio"
-                  name="subtitlesSource"
-                  checked={subtitlesSource === 'manual'}
-                  onChange={() => setSubtitlesSource('manual')}
-                  style={{ accentColor: 'var(--primary)' }}
-                  disabled={loading}
-                />
-                {t.form.uploadCustomSubtitles}
-              </label>
-
-              {subtitlesSource === 'manual' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                  <input
-                    type="file"
-                    accept=".srt,.txt"
-                    id="manual-subtitle-file"
-                    style={{ display: 'none' }}
-                    disabled={loading}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      setManualSubtitlesFileName(file.name);
-                      const reader = new FileReader();
-                      reader.onload = (evt) => {
-                        const text = evt.target?.result as string;
-                        setManualSubtitlesContent(text);
-                        setToastMessage(t.form.subtitlesLoaded(file.name));
-                        setTimeout(() => setToastMessage(null), 3000);
-                      };
-                      reader.readAsText(file);
-                    }}
-                  />
-                  <label
-                    htmlFor="manual-subtitle-file"
-                    className="form-input"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.5rem',
-                      padding: '0.5rem 1rem',
-                      cursor: 'pointer',
-                      background: "rgba(35, 43, 57, 0.028)",
-                      border: '1px solid var(--border-color)',
-                      borderRadius: '8px',
-                      fontSize: '0.85rem',
-                      width: 'auto',
-                      color: 'var(--text-primary)',
-                      transition: 'var(--transition-smooth)'
-                    }}
-                  >
-                    {t.form.chooseSrtTxt}
-                  </label>
-                  {manualSubtitlesFileName && (
-                    <span style={{ fontSize: '0.85rem', color: 'var(--primary)', fontWeight: '500' }}><Icon name="type" />{manualSubtitlesFileName}
-                    </span>
-                  )}
-                </div>
-              )}
             </div>
+          )}
 
-            {subtitlesSource === 'youtube' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.25rem', padding: '0.75rem 0.9rem', background: "rgba(35, 43, 57, 0.011)", border: '1px solid var(--border-color)', borderRadius: '10px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                  <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <span><Icon name="globe" /></span>
-                    <span>{t.form.transcriptLanguage}</span>
-                  </label>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                    {t.form.transcriptLanguageHint}
-                  </span>
+          {/* Collapsible Advanced Setup Drawer (AI Engine, API Key, Manual SRT, Custom Search Range) */}
+          {(() => {
+            const needsAiSetup = (aiProvider === 'gemini' && !apiKey.trim()) || (aiProvider === 'chatgpt' && !chatgpt.ready);
+            const isAdvancedOpen = showAdvancedSetup || needsAiSetup || footballMode;
+            return (
+              <div className={`vizard-advanced-box ${needsAiSetup ? 'needs-attention' : ''}`}>
+                <button
+                  type="button"
+                  className="vizard-advanced-toggle"
+                  onClick={() => setShowAdvancedSetup(prev => !prev)}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span>⚙️</span>
+                    <span>{language === 'id' ? 'Pengaturan Lanjutan (AI Engine, API Key, SRT Manual & Rentang Waktu)' : 'Advanced Settings (AI Engine, API Key, SRT & Custom Range)'}</span>
+                    {needsAiSetup && (
+                      <span style={{ fontSize: '0.7rem', background: 'rgba(239, 68, 68, 0.18)', color: '#fca5a5', padding: '0.1rem 0.45rem', borderRadius: '999px', border: '1px solid rgba(239, 68, 68, 0.35)' }}>
+                        {language === 'id' ? 'Perlu diisi' : 'Required'}
+                      </span>
+                    )}
+                  </div>
+                  <span>{isAdvancedOpen ? '▲' : '▼'}</span>
+                </button>
+
+                {isAdvancedOpen && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', paddingTop: '0.9rem' }}>
+                    {/* AI Engine Configuration */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', padding: '1rem', borderRadius: '12px', background: "rgba(255, 255, 255, 0.03)", border: "1px solid rgba(255, 255, 255, 0.05)" }}>
+                      <h3 style={{ fontSize: '0.86rem', color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', margin: 0 }}>
+                        <Icon name="info" />{t.form.aiSettingsTitle}
+                      </h3>
+
+                      <label className="ai-provider-label">
+                        <span>{language === 'id' ? 'Penyedia AI' : 'AI provider'}</span>
+                        <select id="ai-provider" className="form-input" value={aiProvider} disabled={loading}
+                          onChange={event => {
+                            const value = event.target.value as 'gemini' | 'chatgpt';
+                            setAiProvider(value); localStorage.setItem('cliploop_ai_provider', value); setError(null);
+                          }}>
+                          <option value="gemini">Google Gemini</option>
+                          <option value="chatgpt">ChatGPT</option>
+                        </select>
+                      </label>
+                      {aiProvider === 'chatgpt' && <ChatGPTConnection connection={chatgpt} language={language} disabled={loading} />}
+                      {aiProvider === 'gemini' && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                          <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            <span>
+                              {t.form.apiKeyLabel}
+                              <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 700, color: "#c53b3b", background: "rgba(56, 189, 248, 0.12)", border: "1px solid rgba(56, 189, 248, 0.18)", borderRadius: '4px', padding: '0.1rem 0.35rem', letterSpacing: '0.04em' }}>{t.form.apiKeyRequired}</span>
+                            </span>
+                            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                              <a
+                                href="https://aistudio.google.com/"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                style={{ color: 'var(--primary)', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)' }}
+                                className="action-link-btn"
+                              ><Icon name="key" />{t.form.getFreeKey}
+                              </a>
+                              <span style={{ color: "rgba(255, 255, 255, 0.25)", fontSize: '0.75rem' }}>|</span>
+                              <span
+                                onClick={() => setShowApiKey(!showApiKey)}
+                                style={{ cursor: 'pointer', color: 'var(--primary)', fontSize: '0.75rem' }}
+                              >
+                                {showApiKey ? t.form.hideKey : t.form.showKey}
+                              </span>
+                            </div>
+                          </label>
+                          <input
+                            id="gemini-key-input"
+                            type={showApiKey ? 'text' : 'password'}
+                            className={`form-input${!apiKey.trim() ? ' input-error-highlight' : ''}`}
+                            placeholder={t.form.apiKeyPlaceholder}
+                            value={apiKey}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setApiKey(val);
+                              localStorage.setItem('cheat_clip_gemini_api_key', val);
+                              if (val.trim()) setError(null);
+                            }}
+                            disabled={loading}
+                            style={{ height: '42px' }}
+                          />
+                          {!apiKey.trim() && (
+                            <span style={{ fontSize: '0.75rem', color: "#fca5a5", display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                              <Icon name="settings" />
+                              {t.form.apiKeyErrorHint}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* AI Model Selection */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '1rem' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1, minWidth: 0 }}>
+                            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                              <span>{t.form.aiModelLabel}</span>
+                              {(aiProvider === 'chatgpt' ? chatgpt.loadingModels : loadingModels) && (
+                                <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}><Icon name="clock" />{t.form.fetchingModels}
+                                </span>
+                              )}
+                            </label>
+                            <select
+                              className="form-input"
+                              value={effectiveModel}
+                              onChange={(e) => {
+                                if (aiProvider === 'chatgpt') { chatgpt.chooseModel(e.target.value); return; }
+                                setSelectedModel(e.target.value);
+                                localStorage.setItem('cheat_clip_selected_model', e.target.value);
+                              }}
+                              disabled={loading || (aiProvider === 'chatgpt' && (chatgpt.loadingModels || !chatgpt.models.length))}
+                              style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: "rgba(255, 255, 255, 0.03)", border: '1px solid var(--border-color)', borderRadius: '8px' }}
+                            >
+                              {aiProvider === 'chatgpt' ? (
+                                chatgpt.models.length ? chatgpt.models.map(item => <option key={item.slug} value={item.slug}>{item.display_name}</option>) :
+                                <option value="">{language === 'id' ? 'Hubungkan akun untuk melihat model' : 'Connect an account to see models'}</option>
+                              ) : availableModels.length > 0 ? (
+                                availableModels.map((m) => (
+                                  <option key={m} value={m} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>
+                                    {m}
+                                  </option>
+                                ))
+                              ) : (
+                                <>
+                                  <option value="gemini-2.5-flash" style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>gemini-2.5-flash (Stabil & Cepat)</option>
+                                  <option value="gemini-2.0-flash" style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>gemini-2.0-flash</option>
+                                  <option value="gemini-1.5-flash" style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>gemini-1.5-flash</option>
+                                </>
+                              )}
+                            </select>
+                          </div>
+                          {footballMode && <label htmlFor="football-versions" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1, minWidth: 0, fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            <span>{language === 'id' ? 'Jumlah Video Hasil' : 'Output Videos'}</span>
+                            <select id="football-versions" className="form-input" value={footballVersions}
+                              disabled={loading}
+                              onChange={event => setFootballVersions(Number(event.target.value) as 1 | 2)}
+                              style={{ padding: '0.6rem 0.75rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: "rgba(255, 255, 255, 0.03)", border: '1px solid var(--border-color)', borderRadius: '8px' }}>
+                              <option value={1} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>{language === 'id' ? '1 — Lengkap' : '1 — Full'}</option>
+                              <option value={2} style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}>{language === 'id' ? '2 — Lengkap + Ringkas' : '2 — Full + Compact'}</option>
+                            </select>
+                          </label>}
+                        </div>
+                        <details className="setup-help"><summary>{language === 'id' ? 'Tentang model AI' : 'About AI models'}</summary>
+                          <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem' }}><Icon name="info" />{aiProvider === 'chatgpt' ? (language === 'id' ? 'Model mengikuti akses akun ChatGPT. Sepak bola dianalisis melalui gambar bertimestamp dan transkrip lokal; video perlu diunduh terlebih dahulu.' : 'Models depend on ChatGPT account access. Football uses timestamped images and a local transcript; the video must first be downloaded.') : <><strong>{t.form.resilienceTip}</strong> {t.form.resilienceDesc}</>}
+                          </span>
+                        </details>
+                      </div>
+                    </div>
+
+                    {/* Subtitles Source Section */}
+                    {!footballMode && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', padding: '0.9rem 1rem', borderRadius: '12px', background: "rgba(255, 255, 255, 0.02)", border: "1px solid rgba(255, 255, 255, 0.05)" }}>
+                        <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.subtitlesSource}</label>
+                        <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                            <input
+                              type="radio"
+                              name="subtitlesSource"
+                              checked={subtitlesSource === 'youtube'}
+                              onChange={() => setSubtitlesSource('youtube')}
+                              style={{ accentColor: 'var(--primary)' }}
+                              disabled={loading}
+                            />
+                            {sourceMode === 'youtube' ? t.form.autoFetchYoutube : t.form.autoTranscript}
+                          </label>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                            <input
+                              type="radio"
+                              name="subtitlesSource"
+                              checked={subtitlesSource === 'manual'}
+                              onChange={() => setSubtitlesSource('manual')}
+                              style={{ accentColor: 'var(--primary)' }}
+                              disabled={loading}
+                            />
+                            {t.form.uploadCustomSubtitles}
+                          </label>
+
+                          {subtitlesSource === 'manual' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                              <input
+                                type="file"
+                                accept=".srt,.txt"
+                                id="manual-subtitle-file"
+                                style={{ display: 'none' }}
+                                disabled={loading}
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (!file) return;
+                                  setManualSubtitlesFileName(file.name);
+                                  const reader = new FileReader();
+                                  reader.onload = (evt) => {
+                                    const text = evt.target?.result as string;
+                                    setManualSubtitlesContent(text);
+                                    setToastMessage(t.form.subtitlesLoaded(file.name));
+                                    setTimeout(() => setToastMessage(null), 3000);
+                                  };
+                                  reader.readAsText(file);
+                                }}
+                              />
+                              <label
+                                htmlFor="manual-subtitle-file"
+                                className="form-input"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.5rem',
+                                  padding: '0.45rem 0.9rem',
+                                  cursor: 'pointer',
+                                  background: "rgba(255, 255, 255, 0.06)",
+                                  border: '1px solid var(--border-color)',
+                                  borderRadius: '8px',
+                                  fontSize: '0.82rem',
+                                  width: 'auto',
+                                  color: 'var(--text-primary)'
+                                }}
+                              >
+                                {t.form.chooseSrtTxt}
+                              </label>
+                              {manualSubtitlesFileName && (
+                                <span style={{ fontSize: '0.82rem', color: 'var(--primary)', fontWeight: '500' }}><Icon name="type" />{manualSubtitlesFileName}</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        {subtitlesSource === 'youtube' && (
+                          <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', lineHeight: '1.4' }}>
+                            <Icon name="info" /><strong>{t.form.subtitlesTipTitle}</strong> {t.form.subtitlesTipDesc} <a href="https://downsub.com/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--secondary)', textDecoration: 'underline', fontWeight: '500' }}>downsub.com</a> {t.form.andUploadOption}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Custom Search Range Section */}
+                    {!footballMode && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', padding: '0.9rem 1rem', borderRadius: '12px', background: "rgba(255, 255, 255, 0.02)", border: "1px solid rgba(255, 255, 255, 0.05)" }}>
+                        <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.analysisRange}</label>
+                        <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                            <input
+                              type="radio"
+                              name="rangeType"
+                              checked={rangeType === 'entire'}
+                              onChange={() => setRangeType('entire')}
+                              style={{ accentColor: 'var(--primary)' }}
+                              disabled={loading}
+                            />
+                            {t.form.entireVideo}
+                          </label>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                            <input
+                              type="radio"
+                              name="rangeType"
+                              checked={rangeType === 'custom'}
+                              onChange={() => setRangeType('custom')}
+                              style={{ accentColor: 'var(--primary)' }}
+                              disabled={loading}
+                            />
+                            {t.form.customRange}
+                          </label>
+
+                          {rangeType === 'custom' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                              <input
+                                type="text"
+                                className="form-input"
+                                placeholder={t.form.startPlaceholder}
+                                value={customRangeStart}
+                                onChange={(e) => setCustomRangeStart(e.target.value)}
+                                style={{ width: '140px', padding: '0.45rem 0.7rem', fontSize: '0.85rem' }}
+                                disabled={loading}
+                              />
+                              <span style={{ color: 'var(--text-muted)' }}>{t.form.to}</span>
+                              <input
+                                type="text"
+                                className="form-input"
+                                placeholder={t.form.endPlaceholder}
+                                value={customRangeEnd}
+                                onChange={(e) => setCustomRangeEnd(e.target.value)}
+                                style={{ width: '140px', padding: '0.45rem 0.7rem', fontSize: '0.85rem' }}
+                                disabled={loading}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        {rangeType === 'custom' && (
+                          <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>{t.form.rangeFormatHint}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Visual Gaya Klip Preview Strip (3d2989fa Reference Style) */}
+          {!footballMode && (
+            <div className="setup-style-strip">
+              <div className="setup-style-section">
+                <div className="setup-style-header">
+                  <span>🖼️ {language === 'id' ? 'Gaya Tampilan Awal Klip' : 'Default Clip Layout'}</span>
+                  <span className="setup-style-hint">{language === 'id' ? 'Otomatis diterapkan saat masuk Editor' : 'Applied when entering Studio'}</span>
                 </div>
-                <div className="duration-selector" style={{ maxWidth: '320px' }}>
-                  <button
-                    type="button"
-                    className={`duration-btn ${transcriptLanguage === 'id' ? 'active' : ''}`}
-                    onClick={() => {
-                      setTranscriptLanguage('id');
-                      localStorage.setItem('cheat_clip_transcript_language', 'id');
-                    }}
-                    disabled={loading}
-                  ><Icon name="info" />{t.form.langIndonesian}
-                  </button>
-                  <button
-                    type="button"
-                    className={`duration-btn ${transcriptLanguage === 'en' ? 'active' : ''}`}
-                    onClick={() => {
-                      setTranscriptLanguage('en');
-                      localStorage.setItem('cheat_clip_transcript_language', 'en');
-                    }}
-                    disabled={loading}
-                  ><Icon name="info" />{t.form.langEnglish}
-                  </button>
+                <div className="setup-visual-cards-row">
+                  {[
+                    { id: 'auto', title: 'Auto 9:16', sub: 'AI Fokus Wajah', ratioClass: 'preview-auto' },
+                    { id: 'fit_blur', title: 'Fit Penuh + Blur', sub: '16:9 Latar Blur', ratioClass: 'preview-blur' },
+                    { id: 'crop_11', title: 'Crop 1:1 + Blur', sub: 'Kotak Estetik', ratioClass: 'preview-square' },
+                    { id: 'split', title: 'Split Screen', sub: 'Atas & Bawah', ratioClass: 'preview-split' },
+                  ].map(card => (
+                    <button
+                      key={card.id}
+                      type="button"
+                      disabled={loading}
+                      className={`setup-style-card ${setupLayoutPreset === card.id ? 'active' : ''}`}
+                      onClick={() => applySetupStylePreset(card.id as 'auto' | 'fit_blur' | 'crop_11' | 'split', setupCaptionPreset)}
+                    >
+                      <div className={`setup-card-thumb ${card.ratioClass}`}>
+                        <span className="thumb-frame-box" />
+                      </div>
+                      <span className="setup-card-title">{card.title}</span>
+                      <span className="setup-card-sub">{card.sub}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
-            )}
 
-            {subtitlesSource === 'youtube' && (
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', opacity: 0.8, display: 'block', marginTop: '0.15rem', lineHeight: '1.4' }}><Icon name="info" /><strong>{t.form.subtitlesTipTitle}</strong> {t.form.subtitlesTipDesc} <a href="https://downsub.com/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--secondary)', textDecoration: 'underline', fontWeight: '500' }}>downsub.com</a> {t.form.andUploadOption}
-              </span>
-            )}
-          </div>}
-
-          {/* Custom Search Range Section */}
-          {!footballMode && <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>
-            <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.analysisRange}</label>
-            <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', cursor: 'pointer' }}>
-                <input
-                  type="radio"
-                  name="rangeType"
-                  checked={rangeType === 'entire'}
-                  onChange={() => setRangeType('entire')}
-                  style={{ accentColor: 'var(--primary)' }}
-                  disabled={loading}
-                />
-                {t.form.entireVideo}
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', cursor: 'pointer' }}>
-                <input
-                  type="radio"
-                  name="rangeType"
-                  checked={rangeType === 'custom'}
-                  onChange={() => setRangeType('custom')}
-                  style={{ accentColor: 'var(--primary)' }}
-                  disabled={loading}
-                />
-                {t.form.customRange}
-              </label>
-
-              {rangeType === 'custom' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder={t.form.startPlaceholder}
-                    value={customRangeStart}
-                    onChange={(e) => setCustomRangeStart(e.target.value)}
-                    style={{ width: '150px', padding: '0.5rem 0.75rem', fontSize: '0.875rem' }}
-                    disabled={loading}
-                  />
-                  <span style={{ color: 'var(--text-muted)' }}>{t.form.to}</span>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder={t.form.endPlaceholder}
-                    value={customRangeEnd}
-                    onChange={(e) => setCustomRangeEnd(e.target.value)}
-                    style={{ width: '150px', padding: '0.5rem 0.75rem', fontSize: '0.875rem' }}
-                    disabled={loading}
-                  />
+              <div className="setup-style-section">
+                <div className="setup-style-header">
+                  <span>💬 {language === 'id' ? 'Gaya Subtitle Viral Awal' : 'Default Subtitle Style'}</span>
                 </div>
-              )}
+                <div className="setup-visual-cards-row">
+                  {[
+                    { id: 'viral_pop', title: 'Viral Pop', sample: 'BESAR KECIL', color: '#facc15', bg: '#111827' },
+                    { id: 'beast_punch', title: 'Beast Punch', sample: 'ENERGI FULL', color: '#38bdf8', bg: '#0f172a' },
+                    { id: 'golden_aura', title: 'Klasik Emas', sample: 'KATA KUNCI', color: '#fde047', bg: '#1c1917' },
+                    { id: 'clean_minimal', title: 'Minimal Clean', sample: 'Rapi Bersih', color: '#f8fafc', bg: '#18181b' },
+                  ].map(cap => (
+                    <button
+                      key={cap.id}
+                      type="button"
+                      disabled={loading}
+                      className={`setup-style-card ${setupCaptionPreset === cap.id ? 'active' : ''}`}
+                      onClick={() => applySetupStylePreset(setupLayoutPreset, cap.id as 'viral_pop' | 'beast_punch' | 'golden_aura' | 'clean_minimal')}
+                    >
+                      <div className="setup-card-thumb subtitle-thumb" style={{ background: cap.bg }}>
+                        <span style={{ color: cap.color, fontWeight: 900, fontSize: '0.68rem', letterSpacing: '0.03em' }}>
+                          {cap.sample}
+                        </span>
+                      </div>
+                      <span className="setup-card-title">{cap.title}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
-            {rangeType === 'custom' && (
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                {t.form.rangeFormatHint}
-              </span>
-            )}
-          </div>}
+          )}
+            </div>
+
+            {/* Right Sticky Video Preview & Summary Card (3d2989fa Reference Style) */}
+            <aside className="create-setup-sidebar">
+              {(() => {
+                const ytThumbId = sourceMode === 'youtube' ? parseSetupYouTubeId(url) : null;
+                const canGenerate =
+                  sourceMode === 'youtube'
+                    ? Boolean(url.trim())
+                    : sourceMode === 'gdrive'
+                    ? Boolean(gdriveUrl.trim())
+                    : Boolean(uploadedVideoFile || uploadedVideoInfo);
+                return (
+                  <div className="setup-summary-card">
+                    <div className="setup-thumb-preview">
+                      {ytThumbId ? (
+                        <>
+                          <img
+                            src={`https://i.ytimg.com/vi/${ytThumbId}/hqdefault.jpg`}
+                            alt="YouTube Thumbnail Preview"
+                            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                          />
+                          <span className="setup-thumb-badge">▶ YouTube Siap Dianalisis</span>
+                        </>
+                      ) : uploadedVideoFile || uploadedVideoInfo ? (
+                        <div className="setup-thumb-placeholder">
+                          <Icon name="video" size={28} />
+                          <span style={{ fontWeight: 700, fontSize: '0.82rem', textAlign: 'center', wordBreak: 'break-word' }}>
+                            {uploadedVideoFile?.name || uploadedVideoInfo?.filename}
+                          </span>
+                          <span className="setup-thumb-badge">📁 File Lokal Siap</span>
+                        </div>
+                      ) : sourceMode === 'gdrive' && gdriveUrl.trim() ? (
+                        <div className="setup-thumb-placeholder">
+                          <Icon name="cloud" size={28} />
+                          <span style={{ fontWeight: 700, fontSize: '0.82rem' }}>Google Drive Video</span>
+                          <span className="setup-thumb-badge">☁️ Link Terdeteksi</span>
+                        </div>
+                      ) : (
+                        <div className="setup-thumb-placeholder">
+                          <Icon name="video" size={28} />
+                          <span style={{ fontWeight: 600, fontSize: '0.82rem' }}>
+                            {language === 'id' ? 'Tempel link video YouTube di kiri' : 'Paste a YouTube link on the left'}
+                          </span>
+                          <span style={{ fontSize: '0.7rem', color: 'var(--editor-text-muted)' }}>
+                            {language === 'id' ? 'Pratinjau thumbnail muncul otomatis' : 'Thumbnail preview appears automatically'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="setup-summary-list">
+                      <div className="setup-summary-row">
+                        <span>Mode</span>
+                        <strong>
+                          {analysisMode === 'gaming' ? '🎮 Gaming' : analysisMode === 'football' ? '⚽ Sepak Bola' : '🎯 Podcast / Reguler'}
+                        </strong>
+                      </div>
+                      {!footballMode && (
+                        <div className="setup-summary-row">
+                          <span>Bahasa Video</span>
+                          <strong>{transcriptLanguage === 'id' ? '🇮🇩 Indonesia' : '🇬🇧 English'}</strong>
+                        </div>
+                      )}
+                      <div className="setup-summary-row">
+                        <span>AI Engine</span>
+                        <strong>{aiProvider === 'gemini' ? 'Gemini' : 'ChatGPT'} · {(effectiveModel || 'Auto').slice(0, 18)}</strong>
+                      </div>
+                      {!footballMode && (
+                        <>
+                          <div className="setup-summary-row">
+                            <span>Jumlah Klip</span>
+                            <strong>{clipCountMode === 'auto' ? 'Otomatis AI' : `${targetClipCount} klip`}</strong>
+                          </div>
+                          <div className="setup-summary-row">
+                            <span>Durasi Klip</span>
+                            <strong>{durationPref === 'auto' ? 'Auto Utuh (20–90+ dtk)' : durationPref === '60plus' ? '> 60 dtk (60–110 dtk)' : durationPref}</strong>
+                          </div>
+                        </>
+                      )}
+                      <div className="setup-summary-row">
+                        <span>Sorotan Kamera</span>
+                        <strong>🤖 Multi-Speaker Aktif</strong>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="glowing-btn setup-sidebar-cta"
+                      disabled={loading || isUploadingVideo || !canGenerate}
+                    >
+                      {loading || isUploadingVideo ? (
+                        <>
+                          <Icon name="loader" className="spinner-icon" />
+                          {isUploadingVideo ? t.form.uploadingVideo : t.form.processing}
+                        </>
+                      ) : (
+                        <>
+                          <span>⚡</span>
+                          <span>{t.form.hackClips}</span>
+                        </>
+                      )}
+                    </button>
+
+                    <p style={{ fontSize: '0.68rem', color: 'var(--editor-text-muted)', margin: 0, textAlign: 'center', lineHeight: 1.4 }}>
+                      {language === 'id'
+                        ? 'Menghasilkan klip berhook kuat + subtitle dinamis + sorotan pembicara otomatis.'
+                        : 'Generates high-hook clips + dynamic captions + automatic speaker spotlight.'}
+                    </p>
+                  </div>
+                );
+              })()}
+            </aside>
+          </div>
         </form>
       </section>
+      )}
 
-      {/* Detached & Highlighted Previous Analyses Section */}
-      {history.length > 0 && (
+      {/* STAGE 1 BOTTOM: PREVIOUS ANALYSES / RECENT PROJECTS */}
+      {workspaceStage === 'home' && !loading && history.length > 0 && (
         <section
           id="library"
           className="history-highlight-panel"
@@ -3392,13 +4048,13 @@ Transcript:
                     {t.form.previouslyAnalyzed}
                   </h3>
                   <span style={{
-                    background: "rgba(32, 109, 230, 0.18)",
+                    background: "rgba(56, 189, 248, 0.18)",
                     color: "var(--primary)",
                     fontSize: '0.75rem',
                     fontWeight: 700,
                     padding: '0.15rem 0.65rem',
                     borderRadius: '9999px',
-                    border: "1px solid rgba(32, 109, 230, 0.18)"
+                    border: "1px solid rgba(56, 189, 248, 0.18)"
                   }}>
                     {history.length}
                   </span>
@@ -3449,10 +4105,10 @@ Transcript:
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '0.45rem',
-                  background: "rgba(32, 109, 230, 0.12)",
+                  background: "rgba(56, 189, 248, 0.12)",
                   padding: '0.25rem 0.55rem',
                   borderRadius: '8px',
-                  border: "1px solid rgba(32, 109, 230, 0.18)",
+                  border: "1px solid rgba(56, 189, 248, 0.18)",
                   animation: 'fadeIn 0.2s ease'
                 }}>
                   <span style={{ fontSize: '0.74rem', color: "#c53b3b", fontWeight: 600 }}><Icon name="warning" />{t.form.areYouSure}
@@ -3486,8 +4142,8 @@ Transcript:
                     style={{
                       fontSize: '0.74rem',
                       color: 'var(--text-secondary)',
-                      background: "rgba(35, 43, 57, 0.044)",
-                      border: "1px solid rgba(35, 43, 57, 0.083)",
+                      background: "rgba(255, 255, 255, 0.06)",
+                      border: "1px solid rgba(255, 255, 255, 0.09)",
                       borderRadius: '6px',
                       padding: '0.25rem 0.45rem',
                       cursor: 'pointer',
@@ -3504,8 +4160,8 @@ Transcript:
                   style={{
                     fontSize: '0.75rem',
                     color: "#c53b3b",
-                    background: "rgba(32, 109, 230, 0.1)",
-                    border: "1px solid rgba(32, 109, 230, 0.18)",
+                    background: "rgba(56, 189, 248, 0.1)",
+                    border: "1px solid rgba(56, 189, 248, 0.18)",
                     borderRadius: '8px',
                     padding: '0.45rem 0.75rem',
                     cursor: 'pointer',
@@ -3525,7 +4181,7 @@ Transcript:
                 type="button"
                 onClick={() => setShowHistory(h => !h)}
                 style={{
-                  background: "rgba(35, 43, 57, 0.028)",
+                  background: "rgba(255, 255, 255, 0.06)",
                   border: '1px solid var(--border-color)',
                   color: 'var(--text-secondary)',
                   borderRadius: '8px',
@@ -3561,9 +4217,9 @@ Transcript:
                 <div style={{
                   padding: '2rem 1rem',
                   textAlign: 'center',
-                  background: "rgba(35, 43, 57, 0.011)",
+                  background: "rgba(255, 255, 255, 0.03)",
                   borderRadius: '12px',
-                  border: "1px dashed rgba(35, 43, 57, 0.055)"
+                  border: "1px dashed rgba(255, 255, 255, 0.06)"
                 }}>
                   <span style={{ fontSize: '1.75rem', display: 'block', marginBottom: '0.5rem' }}><Icon name="search" /></span>
                   <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
@@ -3576,8 +4232,8 @@ Transcript:
                       style={{
                         marginTop: '0.75rem',
                         fontSize: '0.78rem',
-                        background: "rgba(32, 109, 230, 0.15)",
-                        border: "1px solid rgba(32, 109, 230, 0.18)",
+                        background: "rgba(56, 189, 248, 0.15)",
+                        border: "1px solid rgba(56, 189, 248, 0.18)",
                         color: "var(--primary)",
                         borderRadius: '6px',
                         padding: '0.35rem 0.8rem',
@@ -3694,8 +4350,8 @@ Transcript:
                             type="button"
                             onClick={(e) => { e.stopPropagation(); loadFromHistory(entry); }}
                             style={{
-                              background: "rgba(32, 109, 230, 0.15)",
-                              border: "1px solid rgba(32, 109, 230, 0.18)",
+                              background: "rgba(56, 189, 248, 0.15)",
+                              border: "1px solid rgba(56, 189, 248, 0.18)",
                               color: "var(--primary)",
                               borderRadius: '6px',
                               padding: '0.35rem 0.75rem',
@@ -3712,8 +4368,8 @@ Transcript:
                             type="button"
                             onClick={(e) => deleteHistoryEntry(entry, e)}
                             style={{
-                              background: "rgba(32, 109, 230, 0.08)",
-                              border: "1px solid rgba(32, 109, 230, 0.18)",
+                              background: "rgba(56, 189, 248, 0.08)",
+                              border: "1px solid rgba(56, 189, 248, 0.18)",
                               color: "#c53b3b",
                               borderRadius: '6px',
                               padding: '0.35rem 0.55rem',
@@ -3737,7 +4393,7 @@ Transcript:
 
       {/* Error state */}
       {error && (
-        <section className="glass-panel" style={{ borderColor: "rgba(32, 109, 230, 0.18)", background: "rgba(32, 109, 230, 0.05)" }}>
+        <section className="glass-panel" style={{ borderColor: "rgba(56, 189, 248, 0.18)", background: "rgba(56, 189, 248, 0.05)" }}>
           <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
             <span style={{ fontSize: '1.5rem', color: "#c53b3b", lineHeight: 1, marginTop: '2px' }}><Icon name="warning" /></span>
             <div style={{ flex: 1 }}>
@@ -3754,7 +4410,7 @@ Transcript:
                     background: "var(--bg-inset)",
                     padding: '0.75rem 1rem',
                     borderRadius: '8px',
-                    border: "1px solid rgba(35, 43, 57, 0.044)",
+                    border: "1px solid rgba(255, 255, 255, 0.06)",
                     fontFamily: 'monospace',
                     maxHeight: '260px',
                     overflowY: 'auto'
@@ -3783,13 +4439,17 @@ Transcript:
                     <button
                       type="button"
                       onClick={() => {
+                        setWorkspaceStage('setup');
+                        setShowAdvancedSetup(true);
                         setSubtitlesSource('manual');
-                        const fileInput = document.getElementById('manual-subtitle-file');
-                        if (fileInput) fileInput.click();
+                        setTimeout(() => {
+                          const fileInput = document.getElementById('manual-subtitle-file');
+                          if (fileInput) fileInput.click();
+                        }, 80);
                       }}
                       style={{
-                        background: "rgba(35, 43, 57, 0.028)",
-                        border: "1px solid rgba(35, 43, 57, 0.083)",
+                        background: "rgba(255, 255, 255, 0.06)",
+                        border: "1px solid rgba(255, 255, 255, 0.09)",
                         color: 'var(--text-primary)',
                         borderRadius: '8px',
                         padding: '0.45rem 0.85rem',
@@ -3803,7 +4463,7 @@ Transcript:
                     ><Icon name="type" />{t.form.uploadCustomSubtitles}
                     </button>
                   </div>
-                  <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.85rem', background: "rgba(35, 43, 57, 0.017)", borderRadius: '8px', borderLeft: "3px solid #916100", fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}><Icon name="info" /><strong>Tip:</strong> {t.errors.noSubtitlesTip}
+                  <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.85rem', background: "rgba(255, 255, 255, 0.03)", borderRadius: '8px', borderLeft: "3px solid #916100", fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}><Icon name="info" /><strong>Tip:</strong> {t.errors.noSubtitlesTip}
                   </div>
                 </>
               ) : (
@@ -3815,16 +4475,20 @@ Transcript:
                       <button
                         type="button"
                         onClick={() => {
-                          const keyInput = document.getElementById('gemini-key-input') as HTMLInputElement | null;
-                          if (keyInput) {
-                            keyInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            keyInput.focus();
-                            keyInput.select();
-                          }
+                          setWorkspaceStage('setup');
+                          setShowAdvancedSetup(true);
+                          setTimeout(() => {
+                            const keyInput = document.getElementById('gemini-key-input') as HTMLInputElement | null;
+                            if (keyInput) {
+                              keyInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                              keyInput.focus();
+                              keyInput.select();
+                            }
+                          }, 80);
                         }}
                         style={{
-                          background: "rgba(32, 109, 230, 0.15)",
-                          border: "1px solid rgba(32, 109, 230, 0.18)",
+                          background: "rgba(56, 189, 248, 0.15)",
+                          border: "1px solid rgba(56, 189, 248, 0.18)",
                           color: "#c53b3b",
                           borderRadius: '8px',
                           padding: '0.4rem 0.85rem',
@@ -3886,7 +4550,7 @@ Transcript:
             </div>
 
             {/* Master Progress Bar */}
-            <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: "rgba(35, 43, 57, 0.011)", borderRadius: '10px', border: "1px solid rgba(35, 43, 57, 0.028)" }}>
+            <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: "rgba(255, 255, 255, 0.03)", borderRadius: '10px', border: "1px solid rgba(255, 255, 255, 0.06)" }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
                 <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                   {t.loading.pipelineCompletion}
@@ -3895,7 +4559,7 @@ Transcript:
                   {overallProgress}%
                 </span>
               </div>
-              <div style={{ height: '7px', background: "rgba(35, 43, 57, 0.028)", borderRadius: '4px', overflow: 'hidden' }}>
+              <div style={{ height: '7px', background: "rgba(255, 255, 255, 0.06)", borderRadius: '4px', overflow: 'hidden' }}>
                 <div
                   style={{
                     height: '100%',
@@ -3976,8 +4640,8 @@ Transcript:
                         alignItems: 'center',
                         gap: '0.4rem',
                         padding: '0.2rem 0.6rem',
-                        background: "rgba(32, 109, 230, 0.12)",
-                        border: "1px solid rgba(32, 109, 230, 0.18)",
+                        background: "rgba(56, 189, 248, 0.12)",
+                        border: "1px solid rgba(56, 189, 248, 0.18)",
                         borderRadius: '6px',
                         fontSize: '0.75rem',
                         color: "var(--primary)",
@@ -4066,10 +4730,62 @@ Transcript:
         </section>
       )}
 
-      {/* Dashboard Section - Video Player, Timeline, and Clip list */}
-      {result && result.analysis_mode !== 'football' && (
-        <main className="dashboard-grid">
-          {/* Left panel: Player + Heatmap */}
+      {/* STAGE 3: VIZARD-STYLE CLEAN RESULTS SCREEN */}
+      {workspaceStage === 'results' && !loading && result && result.analysis_mode !== 'football' && (
+        <>
+          <section className="vizard-results-topbar">
+            <div className="vizard-results-title-group">
+              <button
+                type="button"
+                className="vizard-back-btn"
+                onClick={() => setWorkspaceStage('home')}
+                title={language === 'id' ? 'Mulai proyek video baru' : 'Start new project'}
+              >
+                + {language === 'id' ? 'Video Baru' : 'New Video'}
+              </button>
+              <div style={{ minWidth: 0 }}>
+                <div className="vizard-project-name" title={result.title}>{result.title}</div>
+                <div className="vizard-project-meta">
+                  <span>{sortedClips.length} {language === 'id' ? 'klip ditemukan' : 'clips found'}</span>
+                  <span>•</span>
+                  <span>{result.model || effectiveModel}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="vizard-results-actions">
+              <button
+                type="button"
+                className={`vizard-drawer-toggle-btn ${showOriginalVideoDrawer ? 'active' : ''}`}
+                onClick={() => setShowOriginalVideoDrawer(prev => !prev)}
+              >
+                <span>🎬</span>
+                <span>{showOriginalVideoDrawer ? (language === 'id' ? 'Tutup Video Asli' : 'Hide Original Video') : (language === 'id' ? 'Video Asli & Heatmap' : 'Original Video & Heatmap')}</span>
+              </button>
+              <button
+                type="button"
+                className="vizard-secondary-pill-btn"
+                onClick={() => setWorkspaceStage('setup')}
+              >
+                <span>⚙️</span>
+                <span>{language === 'id' ? 'Atur Ulang' : 'Re-configure'}</span>
+              </button>
+              {sortedClips.length > 0 && (
+                <button
+                  type="button"
+                  className="vizard-primary-studio-btn"
+                  onClick={() => openStudioForClip(activeClip || sortedClips[0])}
+                >
+                  <span>🎨</span>
+                  <span>{language === 'id' ? `Buka Studio (${markedClipsList.length || sortedClips.length} Klip) →` : `Open Studio (${markedClipsList.length || sortedClips.length}) →`}</span>
+                </button>
+              )}
+            </div>
+          </section>
+
+        <main className={`dashboard-grid ${(showOriginalVideoDrawer && dashboardLayoutMode === 'split') ? '' : 'dashboard-full-mode'}`}>
+          {/* Left panel: Collapsible Player + Heatmap + AI Summary Drawer */}
+          {showOriginalVideoDrawer && (
           <div className="sticky-player-panel" ref={leftPanelRef}>
             <div className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               <h2 style={{ fontSize: '1.25rem', lineHeight: 1.3 }}>{result.title}</h2>
@@ -4138,8 +4854,8 @@ Transcript:
                     padding: '0.5rem 1rem',
                     borderRadius: '8px',
                     cursor: 'pointer',
-                    background: "rgba(35, 43, 57, 0.017)",
-                    border: "1px solid rgba(35, 43, 57, 0.044)",
+                    background: "rgba(255, 255, 255, 0.03)",
+                    border: "1px solid rgba(255, 255, 255, 0.06)",
                     color: 'var(--text-primary)'
                   }}
                 >
@@ -4163,7 +4879,7 @@ Transcript:
                     borderRadius: '8px',
                     cursor: isDownloadingRaw ? 'not-allowed' : 'pointer',
                     background: "var(--bg-surface-hover)",
-                    border: "1px solid rgba(32, 109, 230, 0.18)",
+                    border: "1px solid rgba(56, 189, 248, 0.18)",
                     color: "var(--text-primary)",
                     fontWeight: 600
                   }}
@@ -4278,8 +4994,8 @@ Transcript:
                         alignItems: 'center',
                         gap: '0.25rem',
                         borderRadius: '6px',
-                        background: copyTimestampMenuTarget === 'overview' ? "rgba(32, 109, 230, 0.15)" : "rgba(35, 43, 57, 0.028)",
-                        border: `1px solid ${copyTimestampMenuTarget === 'overview' ? "rgba(32, 109, 230, 0.18)" : 'var(--border-color)'}`,
+                        background: copyTimestampMenuTarget === 'overview' ? "rgba(56, 189, 248, 0.15)" : "rgba(255, 255, 255, 0.06)",
+                        border: `1px solid ${copyTimestampMenuTarget === 'overview' ? "rgba(56, 189, 248, 0.18)" : 'var(--border-color)'}`,
                         color: copyTimestampMenuTarget === 'overview' ? 'var(--secondary)' : 'var(--text-secondary)',
                         cursor: 'pointer',
                         fontWeight: 600,
@@ -4320,8 +5036,8 @@ Transcript:
                           padding: '0.5rem',
                           borderRadius: '6px',
                           background: isSelected
-                            ? "rgba(32, 109, 230, 0.1)"
-                            : "rgba(35, 43, 57, 0.011)",
+                            ? "rgba(56, 189, 248, 0.1)"
+                            : "rgba(255, 255, 255, 0.03)",
                           border: isSelected
                             ? '1px solid var(--secondary)'
                             : '1px solid transparent',
@@ -4363,9 +5079,9 @@ Transcript:
                             fontWeight: 700,
                             color: clip.virality_score >= 90 ? 'var(--secondary)' : 'var(--primary)',
                             background: clip.virality_score >= 90
-                              ? "rgba(32, 109, 230, 0.12)"
-                              : "rgba(32, 109, 230, 0.12)",
-                            border: `1px solid ${clip.virality_score >= 90 ? "rgba(32, 109, 230, 0.18)" : "rgba(32, 109, 230, 0.18)"}`,
+                              ? "rgba(56, 189, 248, 0.12)"
+                              : "rgba(56, 189, 248, 0.12)",
+                            border: `1px solid ${clip.virality_score >= 90 ? "rgba(56, 189, 248, 0.18)" : "rgba(56, 189, 248, 0.18)"}`,
                             borderRadius: '4px',
                             padding: '0.05rem 0.35rem',
                             whiteSpace: 'nowrap'
@@ -4402,13 +5118,68 @@ Transcript:
               </div>
             </div>
           </div>
+          )}
 
           {/* Right panel: Suggested Clips scrollable list */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', maxHeight: leftPanelHeight ? `${leftPanelHeight}px` : '80vh' }}>
+          <div style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '1.25rem',
+            maxHeight: (dashboardLayoutMode === 'split' && leftPanelHeight) ? `${leftPanelHeight}px` : 'none',
+            width: '100%'
+          }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1.25rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <h2 style={{ fontSize: '1.5rem', fontFamily: 'Outfit' }}>{t.results.recommendedClips}</h2>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 'bold' }}>{t.results.sortLabel(sortBy.toUpperCase())}</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <h2 style={{ fontSize: '1.4rem', fontFamily: 'Outfit', fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span style={{ color: '#38bdf8' }}>🎬</span>
+                    <span>{t.results.recommendedClips}</span>
+                  </h2>
+                  <span style={{ fontSize: '0.75rem', background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', padding: '0.2rem 0.6rem', borderRadius: '6px', fontWeight: 700 }}>
+                    {sortedClips.length} Klip
+                  </span>
+                </div>
+
+                {/* View Switcher: Daftar Rapi Vizard vs Slider vs Grid */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <div className="layout-segmented-control">
+                    <button
+                      type="button"
+                      className={`segmented-btn ${(clipsViewMode === 'vizard' || clipsViewMode === 'list') ? 'active' : ''}`}
+                      onClick={() => setClipsViewMode('vizard')}
+                      title="Tampilan Rapi Ala Vizard (Thumbnail 9:16 + Skor + Transkrip)"
+                    >
+                      <span>▤ Daftar Rapi</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${clipsViewMode === 'carousel' ? 'active' : ''}`}
+                      onClick={() => setClipsViewMode('carousel')}
+                      title="Tampilan Slider 9:16 HP (Bisa Digeser)"
+                    >
+                      <span>🎠 Slider 9:16</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${clipsViewMode === 'grid' ? 'active' : ''}`}
+                      onClick={() => setClipsViewMode('grid')}
+                      title="Tampilan Storyboard Grid (CapCut / OpusClip)"
+                    >
+                      <span>🎴 Grid Visual</span>
+                    </button>
+                  </div>
+
+                  {showOriginalVideoDrawer && (
+                    <button
+                      type="button"
+                      className="dashboard-mode-toggle-btn"
+                      onClick={() => setDashboardLayoutMode(dashboardLayoutMode === 'full' ? 'split' : 'full')}
+                      title={dashboardLayoutMode === 'full' ? 'Beralih ke layout split samping' : 'Beralih ke layout lebar penuh'}
+                    >
+                      {dashboardLayoutMode === 'full' ? '◫ Split Layar' : '🖥️ Layar Penuh'}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Analysis Metadata Info Bar */}
@@ -4419,7 +5190,7 @@ Transcript:
                 gap: '1rem',
                 padding: '0.6rem 1rem',
                 borderRadius: '10px',
-                background: "rgba(35, 43, 57, 0.011)",
+                background: "rgba(255, 255, 255, 0.03)",
                 border: '1px solid var(--border-color)',
                 fontSize: '0.8rem',
                 color: 'var(--text-secondary)',
@@ -4484,9 +5255,45 @@ Transcript:
                 </select>
               </div>
 
+              {/* Soclvisuals-style Capsule Filter Tabs (All, Hot, Rendered, Review All) */}
+              <div className="socl-filter-tabs">
+                <button
+                  type="button"
+                  className={`socl-pill-btn ${viralityFilter === 'all' ? 'active-yellow' : ''}`}
+                  onClick={() => setViralityFilter('all')}
+                  title="Tampilkan semua klip"
+                >
+                  <span>All {result.clips.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`socl-pill-btn ${viralityFilter === 'high' ? 'active-hot' : ''}`}
+                  onClick={() => setViralityFilter(viralityFilter === 'high' ? 'all' : 'high')}
+                  title="Filter klip viralitas tinggi"
+                >
+                  <span>🔥 Hot {result.clips.filter(c => c.virality_score >= 90).length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`socl-pill-btn ${viralityFilter === 'marked' ? 'active-marked' : ''}`}
+                  onClick={() => setViralityFilter(viralityFilter === 'marked' ? 'all' : 'marked')}
+                  title="Filter klip yang dipilih"
+                >
+                  <span>☑️ Rendered {result.clips.filter(c => !!markedClips[`${c.start_time}_${c.end_time}`]).length}</span>
+                </button>
+
+                <div
+                  className="socl-review-all-link"
+                  onClick={() => openStudioForClip(activeClip || sortedClips[0])}
+                  title="Lompat ke Clip Studio untuk review semua"
+                >
+                  <span>Review all in Studio ›</span>
+                </div>
+              </div>
+
               {/* Stats and Exports */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                   <span>{t.results.showingClipsCount(sortedClips.length, result.clips.length)}</span>
                   {result.clips && result.clips.length > 0 && (
                     <button
@@ -4495,8 +5302,8 @@ Transcript:
                       onClick={() => toggleAllMarkedClips()}
                       title={result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? t.results.unmarkAllClips : t.results.markAllClips}
                       style={{
-                        background: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? "rgba(32, 109, 230, 0.12)" : "rgba(32, 109, 230, 0.12)",
-                        border: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? "1px solid rgba(32, 109, 230, 0.18)" : "1px solid rgba(32, 109, 230, 0.18)",
+                        background: "rgba(56, 189, 248, 0.12)",
+                        border: "1px solid rgba(56, 189, 248, 0.18)",
                         color: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? "#c53b3b" : 'var(--primary)',
                         borderRadius: '5px',
                         padding: '0.2rem 0.55rem',
@@ -4512,6 +5319,16 @@ Transcript:
                       {result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`])
                         ? t.results.unmarkAllClips
                         : t.results.markAllClips}
+                    </button>
+                  )}
+                  {result.clips.filter(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]).length > 0 && (
+                    <button
+                      type="button"
+                      className="storyboard-quick-studio-batch-btn"
+                      onClick={() => openStudioForClip(activeClip || sortedClips[0])}
+                      title="Buka semua klip terpilih di Clip Studio"
+                    >
+                      <span>⚡ Buka {result.clips.filter(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]).length} Klip di Studio (9:16)</span>
                     </button>
                   )}
                 </div>
@@ -4563,322 +5380,687 @@ Transcript:
               </div>
             </div>
 
-            <div className="clips-list" style={{ maxHeight: 'none', flex: 1 }}>
-              {sortedClips.length === 0 ? (
-                <div style={{ textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-                  {t.results.noClipsMatch}
+            {sortedClips.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
+                {t.results.noClipsMatch}
+              </div>
+            ) : clipsViewMode === 'carousel' ? (
+              <div className="phone-carousel-wrapper">
+                <button
+                  type="button"
+                  className="carousel-nav-btn prev"
+                  onClick={() => scrollCarousel('left')}
+                  title="Geser ke kiri"
+                  aria-label="Previous clips"
+                >
+                  ‹
+                </button>
+
+                <div
+                  className="phone-carousel-track"
+                  ref={carouselRef}
+                >
+                  {sortedClips.map((clip, index) => {
+                    const isActive = activeClip?.start_time === clip.start_time && activeClip?.end_time === clip.end_time;
+                    const isMarked = !!markedClips[`${clip.start_time}_${clip.end_time}`];
+                    const clipDuration = clip.end_time - clip.start_time;
+                    const videoThumb = (result.source_type === 'youtube' || (!result.video_id?.startsWith('upload_') && !result.video_id?.startsWith('gdrive_')))
+                      ? `https://img.youtube.com/vi/${result.video_id}/hqdefault.jpg`
+                      : null;
+                    const categoryTag = index % 4 === 0 ? 'CTRL' : index % 4 === 1 ? 'INSP' : index % 4 === 2 ? 'EDU' : 'HOOK';
+                    const categoryClass = index % 4 === 0 ? 'tag-ctrl' : index % 4 === 1 ? 'tag-insp' : index % 4 === 2 ? 'tag-edu' : 'tag-hook';
+                    const quoteText = clip.key_quotes && clip.key_quotes[0]
+                      ? clip.key_quotes[0]
+                      : clip.hook_variations && clip.hook_variations[0]
+                      ? clip.hook_variations[0]
+                      : clip.title;
+
+                    return (
+                      <div
+                        key={index}
+                        id={`phone-reel-card-${index}`}
+                        className={`phone-reel-card ${isActive ? 'active' : ''} ${isMarked ? 'is-marked' : ''}`}
+                        onClick={() => {
+                          setActiveClip(clip);
+                        }}
+                      >
+                        {/* Dynamic Island Notch */}
+                        <div className="phone-dynamic-island" />
+
+                        {/* 9:16 Video Background Thumbnail */}
+                        {videoThumb ? (
+                          <img
+                            src={videoThumb}
+                            alt={clip.title}
+                            className="phone-reel-thumb"
+                            loading="lazy"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).src = `https://img.youtube.com/vi/${result.video_id}/mqdefault.jpg`;
+                            }}
+                          />
+                        ) : (
+                          <div className="phone-reel-thumb" style={{ background: '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                            <Icon name="video" size={36} />
+                          </div>
+                        )}
+
+                        {/* Dark Gradient Overlay */}
+                        <div className="phone-reel-overlay-gradient" />
+
+                        {/* Top Pills Row (Soclvisuals Category & Star/Score) */}
+                        <div className="phone-reel-top-row">
+                          <span className={`phone-tag-category ${categoryClass}`}>
+                            {categoryTag}
+                          </span>
+                          <span className="phone-tag-score">
+                            ★ {clip.virality_score} · {formatSeconds(clipDuration)}
+                          </span>
+                        </div>
+
+                        {/* Hover / Center Play Button */}
+                        <div
+                          className="phone-center-play"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playClip(clip);
+                          }}
+                          title="Putar klip di player"
+                        >
+                          <svg viewBox="0 0 24 24" fill="currentColor" width="22" height="22">
+                            <path d="M8 5v14l11-7z" />
+                          </svg>
+                        </div>
+
+                        {/* Bottom Phone Card Footer */}
+                        <div className="phone-reel-bottom">
+                          {/* Live Subtitle / Spoken Hook Preview */}
+                          <div className="phone-subtitles-preview" title={quoteText}>
+                            "{quoteText}"
+                          </div>
+
+                          {/* Meta Row: 9:16 Aspect Tag + Checkbox */}
+                          <div className="phone-meta-row">
+                            <span className="phone-aspect-pill">9:16</span>
+                            <label
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', cursor: 'pointer', fontSize: '0.68rem', color: '#cbd5e1', fontWeight: 600 }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isMarked}
+                                onChange={() => toggleMarkedClip(`${clip.start_time}_${clip.end_time}`)}
+                                style={{ width: '14px', height: '14px', accentColor: '#38bdf8', cursor: 'pointer' }}
+                              />
+                              <span>Pilih</span>
+                            </label>
+                          </div>
+
+                          {/* 1-Click Studio CTA */}
+                          <button
+                            type="button"
+                            className="phone-open-studio-cta"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openStudioForClip(clip);
+                            }}
+                            title="Buka dan edit di Clip Studio 9:16"
+                          >
+                            <span>⚡ Edit di Studio (9:16)</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              ) : (
-                sortedClips.map((clip, index) => {
+
+                <button
+                  type="button"
+                  className="carousel-nav-btn next"
+                  onClick={() => scrollCarousel('right')}
+                  title="Geser ke kanan"
+                  aria-label="Next clips"
+                >
+                  ›
+                </button>
+              </div>
+            ) : (clipsViewMode === 'grid' || clipsViewMode === 'feed') ? (
+              <div className={`storyboard-card-grid ${clipsViewMode === 'feed' ? 'aspect-9-16' : ''}`}>
+                {sortedClips.map((clip, index) => {
                   const isActive = activeClip?.start_time === clip.start_time && activeClip?.end_time === clip.end_time;
+                  const isMarked = !!markedClips[`${clip.start_time}_${clip.end_time}`];
                   const isExpanded = expandedClipIndex === index;
+                  const clipDuration = clip.end_time - clip.start_time;
+                  const clipKey = `${clip.start_time}_${clip.end_time}`;
+                  const clipDlState = clipDownloadStates[clipKey];
+                  const isDl = clipDlState?.status === 'downloading';
+                  const isReady = clipDlState?.status === 'ready';
+                  const videoThumb = (result.source_type === 'youtube' || (!result.video_id?.startsWith('upload_') && !result.video_id?.startsWith('gdrive_')))
+                    ? `https://img.youtube.com/vi/${result.video_id}/hqdefault.jpg`
+                    : null;
 
                   return (
                     <div
                       key={index}
                       id={`clip-card-${index}`}
-                      className={`clip-card ${isActive ? 'active' : ''}`}
+                      className={`storyboard-card ${isActive ? 'active' : ''} ${isMarked ? 'is-marked' : ''}`}
                       onClick={() => {
                         setActiveClip(clip);
-                        setExpandedClipIndex(isExpanded ? null : index);
                       }}
                     >
-                      {/* Header */}
-                      <div className="clip-header">
-                        <div style={{ display: 'flex', alignItems: 'center', marginTop: '0.25rem' }}>
-                          <input
-                            type="checkbox"
-                            checked={!!markedClips[`${clip.start_time}_${clip.end_time}`]}
-                            onChange={(e) => {
-                              e.stopPropagation();
-                              toggleMarkedClip(`${clip.start_time}_${clip.end_time}`);
-                            }}
-                            style={{
-                              width: '18px',
-                              height: '18px',
-                              cursor: 'pointer',
-                              accentColor: 'var(--primary)'
+                      {/* Media Box */}
+                      <div className="storyboard-thumb-container">
+                        {videoThumb ? (
+                          <img
+                            src={videoThumb}
+                            alt={clip.title}
+                            className="storyboard-thumb-img"
+                            loading="lazy"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).src = `https://img.youtube.com/vi/${result.video_id}/mqdefault.jpg`;
                             }}
                           />
-                        </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                            <span className="clip-title" style={{ color: !!markedClips[`${clip.start_time}_${clip.end_time}`] ? 'var(--secondary)' : 'var(--text-primary)', opacity: 1 }}>
-                              {clip.title}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleCopyText(clip.title, 'Title');
-                              }}
-                              style={{
-                                background: "rgba(35, 43, 57, 0.028)",
-                                border: '1px solid var(--border-color)',
-                                cursor: 'pointer',
-                                padding: '2px 6px',
-                                borderRadius: '4px',
-                                fontSize: '0.7rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '2px',
-                                color: 'var(--text-secondary)',
-                                transition: 'var(--transition-smooth)'
-                              }}
-                              onMouseEnter={(e) => {
-                                e.currentTarget.style.background = 'rgba(168, 85, 247, 0.15)';
-                                e.currentTarget.style.color = 'var(--primary)';
-                                e.currentTarget.style.borderColor = 'rgba(168, 85, 247, 0.3)';
-                              }}
-                              onMouseLeave={(e) => {
-                                e.currentTarget.style.background = 'rgba(255, 255, 255, 0.05)';
-                                e.currentTarget.style.color = 'var(--text-secondary)';
-                                e.currentTarget.style.borderColor = 'var(--border-color)';
-                              }}
-                              title={t.results.copyTitleTooltip}
-                            ><Icon name="copy" />{t.results.copyMini}
-                            </button>
+                        ) : (
+                          <div className="storyboard-thumb-fallback">
+                            <Icon name="video" size={32} />
+                            <span>Preview Video</span>
                           </div>
-                          <div className="score-meta" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                            <span
-                              className="timestamp-pill"
-                              onClick={(e) => handleCopyTimestamp(clip, e)}
-                              title={t.results.copyTimestampTooltip}
-                            ><Icon name="clock" />{formatSeconds(clip.start_time)} - {formatSeconds(clip.end_time)}
-                            </span>
-                            <span>{t.results.durationLabel(formatSeconds(clip.end_time - clip.start_time))}</span>
-                            {clip.goal_time !== undefined && <span><Icon name="video" />{formatSeconds(clip.goal_time)} · {clip.replay_included ? (language === 'id' ? 'Replay disertakan' : 'Replay included') : (language === 'id' ? 'Tanpa replay' : 'No replay')}</span>}
-                            {clip.hook_time !== undefined && (
-                              <span 
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleSeek(clip.hook_time!);
-                                }}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '2px',
-                                  fontSize: '0.72rem',
-                                  fontWeight: 'bold',
-                                  color: 'var(--accent)',
-                                  background: 'rgba(16, 185, 129, 0.12)',
-                                  border: '1px solid rgba(16, 185, 129, 0.35)',
-                                  borderRadius: '4px',
-                                  padding: '0.05rem 0.35rem',
-                                  cursor: 'pointer',
-                                  whiteSpace: 'nowrap'
-                                }}
-                                title={t.results.hookClickHint}
-                              >
-                                {t.results.hookLabel(formatSeconds(clip.hook_time))}
-                              </span>
-                            )}
+                        )}
+
+                        {/* Top Badges */}
+                        <div className="storyboard-floating-header">
+                          <div className={`storyboard-rank-badge ${index === 0 ? 'rank-1' : index === 1 ? 'rank-2' : index === 2 ? 'rank-3' : 'rank-other'}`}>
+                            {index === 0 ? '👑 #1 TOP VIRAL' : index === 1 ? '🔥 #2 TRENDING' : index === 2 ? '⚡ #3 HOT PICK' : `#${index + 1}`}
+                          </div>
+
+                          <div className={`storyboard-score-badge ${clip.virality_score >= 90 ? 'score-high' : 'score-medium'}`}>
+                            <span>🔥</span>
+                            <strong>{clip.virality_score}</strong>
+                            <span style={{ fontSize: '0.65rem', opacity: 0.8 }}>/100</span>
                           </div>
                         </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.35rem' }}>
-                          <div className={`score-badge ${clip.virality_score >= 90 ? 'score-high' : 'score-medium'}`}>
-                            <span><Icon name="info" /></span>
-                            <span>{result.analysis_mode === 'football' ? `${language === 'id' ? 'Keyakinan gol' : 'Goal confidence'}: ${clip.virality_score}%` : t.results.viralityBadge(clip.virality_score)}</span>
-                          </div>
-                          {!!markedClips[`${clip.start_time}_${clip.end_time}`] && (
-                            <div style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              fontSize: '0.65rem',
-                              fontWeight: 'bold',
-                              color: 'var(--secondary)',
-                              background: "rgba(32, 109, 230, 0.12)",
-                              padding: '0.15rem 0.4rem',
-                              borderRadius: '4px',
-                              border: '1px solid var(--secondary)'
-                            }}>
-                              {t.results.markedBadge}
-                            </div>
-                          )}
+
+                        {/* Bottom Time Badges */}
+                        <div className="storyboard-floating-footer">
+                          <span className="storyboard-time-pill">
+                            ⏱️ {formatSeconds(clipDuration)}
+                          </span>
+                          <span
+                            className="storyboard-time-pill range"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSeek(clip.start_time);
+                            }}
+                            title="Klik untuk seek ke titik awal"
+                          >
+                            {formatSeconds(clip.start_time)} - {formatSeconds(clip.end_time)}
+                          </span>
                         </div>
-                      </div>
 
-                          {clip.detection_evidence && <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>{clip.detection_evidence}</p>}
-
-                      {/* Key spoken quotes */}
-                      {clip.key_quotes && clip.key_quotes.length > 0 && (
-                        <div className="clip-quotes">
-                          {clip.key_quotes.map((quote, qIdx) => (
-                            <div key={qIdx} className="quote-item">“{quote}”</div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Suggestions: Title, Caption */}
-                      {(clip.title_suggestion || clip.caption_suggestion) && (
-                        <div className="clip-suggestions">
-                          {clip.title_suggestion && (
-                            <div className="suggestion-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                              <div style={{ flex: 1 }}>
-                                <span className="suggestion-label">{t.results.titlePrefix}</span>{' '}
-                                <span className="suggestion-value">{clip.title_suggestion}</span>
-                              </div>
-                              <button
-                                type="button"
-                                className="copy-mini-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleCopyText(clip.title_suggestion!, 'Title');
-                                }}
-                                title={t.results.copyTitleTooltip}
-                              ><Icon name="copy" /></button>
-                            </div>
-                          )}
-                          {clip.caption_suggestion && (
-                            <div className="suggestion-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                              <div style={{ flex: 1 }}>
-                                <span className="suggestion-label">{t.results.captionPrefix}</span>{' '}
-                                <span className="suggestion-value">
-                                  {(() => {
-                                    const lowercaseHashtags = (clip.hashtag_suggestion || '').toLowerCase();
-                                    if (!lowercaseHashtags) return clip.caption_suggestion;
-                                    if (clip.caption_suggestion.toLowerCase().includes(lowercaseHashtags)) return clip.caption_suggestion;
-                                    return `${clip.caption_suggestion} ${lowercaseHashtags}`;
-                                  })()}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                className="copy-mini-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const captionText = (() => {
-                                    const caption = clip.caption_suggestion || '';
-                                    const lowercaseHashtags = (clip.hashtag_suggestion || '').toLowerCase();
-                                    if (!lowercaseHashtags) return caption;
-                                    if (caption.toLowerCase().includes(lowercaseHashtags)) return caption;
-                                    return `${caption} ${lowercaseHashtags}`;
-                                  })();
-                                  handleCopyText(captionText, 'Caption');
-                                }}
-                                title={t.results.copyCaptionTooltip}
-                              ><Icon name="copy" /></button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Row 1: Primary Actions (Preview Clip on Left, Download Clip on Right) */}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.6rem', borderTop: "1px solid rgba(35, 43, 57, 0.017)", paddingTop: '0.75rem', gap: '0.5rem' }}>
-                        <button
-                          type="button"
-                          className="glowing-btn"
-                          style={{ padding: '0.4rem 0.9rem', fontSize: '0.78rem', borderRadius: '8px', boxShadow: 'none', whiteSpace: 'nowrap' }}
+                        {/* Hover Play Button */}
+                        <div
+                          className="storyboard-hover-play"
                           onClick={(e) => {
                             e.stopPropagation();
                             playClip(clip);
                           }}
+                          title="Putar klip di player utama"
                         >
-                          {t.results.previewClip}
-                        </button>
+                          <div className="storyboard-play-icon-circle">
+                            <svg viewBox="0 0 24 24" fill="currentColor" width="22" height="22">
+                              <path d="M8 5v14l11-7z" />
+                            </svg>
+                          </div>
+                          <span className="storyboard-hover-play-text">Putar Klip</span>
+                        </div>
+                      </div>
 
-                        {(() => {
-                          const clipKey = `${clip.start_time}_${clip.end_time}`;
-                          const clipDlState = clipDownloadStates[clipKey];
-                          const isDl = clipDlState?.status === 'downloading';
-                          const isReady = clipDlState?.status === 'ready';
+                      {/* Content Body */}
+                      <div className="storyboard-info-body">
+                        {/* Title Row with Checkbox */}
+                        <div className="storyboard-header-row">
+                          <input
+                            type="checkbox"
+                            className="storyboard-checkbox"
+                            checked={isMarked}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              toggleMarkedClip(`${clip.start_time}_${clip.end_time}`);
+                            }}
+                            title="Pilih klip ini untuk studio & batch"
+                          />
+                          <h3 className="storyboard-title" title={clip.title}>
+                            {clip.title}
+                          </h3>
+                          <button
+                            type="button"
+                            className="storyboard-copy-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCopyText(clip.title, 'Judul');
+                            }}
+                            title="Salin Judul"
+                          >
+                            <Icon name="copy" size={14} />
+                          </button>
+                        </div>
 
-                          return (
+                        {/* Viral Hook Snippet */}
+                        {clip.hook_variations && clip.hook_variations.length > 0 ? (
+                          <div className="storyboard-hook-box">
+                            <span className="hook-pill-tag">🎣 HOOK VIRAL</span>
+                            <p className="hook-quote-text">"{clip.hook_variations[0]}"</p>
+                          </div>
+                        ) : clip.key_quotes && clip.key_quotes.length > 0 ? (
+                          <div className="storyboard-hook-box">
+                            <span className="hook-pill-tag">💬 KUTIPAN</span>
+                            <p className="hook-quote-text">“{clip.key_quotes[0]}”</p>
+                          </div>
+                        ) : null}
+
+                        {/* Evidence */}
+                        {clip.detection_evidence && (
+                          <p className="storyboard-evidence">
+                            💡 {clip.detection_evidence}
+                          </p>
+                        )}
+
+                        {/* Expandable Details Drawer */}
+                        {isExpanded && (
+                          <div className="storyboard-drawer" onClick={(e) => e.stopPropagation()}>
+                            {clip.transcript && (
+                              <div className="drawer-subblock">
+                                <span className="drawer-subblock-title">📝 Transkrip Klip</span>
+                                <p className="drawer-subblock-content">{clip.transcript}</p>
+                              </div>
+                            )}
+                            {clip.caption_suggestion && (
+                              <div className="drawer-subblock">
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
+                                  <span className="drawer-subblock-title">📱 Caption Sosmed</span>
+                                  <button
+                                    type="button"
+                                    className="copy-mini-btn"
+                                    onClick={() => {
+                                      const caption = clip.caption_suggestion || '';
+                                      const tags = (clip.hashtag_suggestion || '').toLowerCase();
+                                      const text = tags && !caption.toLowerCase().includes(tags) ? `${caption}\n\n${tags}` : caption;
+                                      handleCopyText(text, 'Caption');
+                                    }}
+                                  >
+                                    Salin
+                                  </button>
+                                </div>
+                                <p className="drawer-subblock-content">{clip.caption_suggestion}</p>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Action Buttons */}
+                        <div className="storyboard-card-actions">
+                          <button
+                            type="button"
+                            className="storyboard-studio-cta"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openStudioForClip(clip);
+                            }}
+                            title="Buka dan edit di Clip Studio 9:16"
+                          >
+                            <span>⚡ Buka di Studio (9:16)</span>
+                          </button>
+
+                          <div className="storyboard-secondary-actions">
                             <button
                               type="button"
-                              className="form-input"
-                              disabled={isDl}
-                              style={{
-                                width: 'auto',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.35rem',
-                                padding: '0.4rem 0.85rem',
-                                fontSize: '0.78rem',
-                                borderRadius: '8px',
-                                whiteSpace: 'nowrap',
-                                cursor: isDl ? 'not-allowed' : 'pointer',
-                                background: isReady
-                                  ? 'rgba(34, 197, 94, 0.15)'
-                                  : "rgba(32, 109, 230, 0.12)",
-                                border: isReady
-                                  ? '1px solid rgba(34, 197, 94, 0.4)'
-                                  : "1px solid rgba(32, 109, 230, 0.18)",
-                                color: isReady
-                                  ? "#18865b"
-                                  : "var(--primary)",
-                                fontWeight: 600,
-                                transition: 'var(--transition-smooth)'
-                              }}
+                              className="storyboard-tool-btn"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setTrimmerClip(clip);
                               }}
-                              title={t.results.downloadRawClipTooltip}
+                              title="Potong awal & akhir durasi klip"
+                            >
+                              <Icon name="scissors" size={14} />
+                              <span>Trim</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className="storyboard-tool-btn"
+                              disabled={isDl}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setTrimmerClip(clip);
+                              }}
+                              title="Unduh klip"
+                              style={{ color: isReady ? '#10b981' : undefined }}
                             >
                               {isDl ? (
                                 <>
-                                  <Icon name="loader" className="spinner-icon" />
-                                  <span>{t.results.downloadingRawClip}</span>
+                                  <Icon name="loader" size={14} className="spinner-icon" />
+                                  <span>Unduh...</span>
                                 </>
                               ) : isReady ? (
                                 <>
-                                  <span><Icon name="check" />{t.results.downloadedRawClip}</span>
+                                  <Icon name="check" size={14} />
+                                  <span>Siap</span>
                                 </>
                               ) : (
                                 <>
-                                  <span><Icon name="scissors" />{t.results.downloadRawClip}</span>
+                                  <Icon name="download" size={14} />
+                                  <span>Unduh</span>
                                 </>
                               )}
                             </button>
-                          );
-                        })()}
-                      </div>
 
-                      {/* Row 2: Secondary Utilities (Copy Timestamp, Copy Details, Show Transcript) */}
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '0.45rem', marginTop: '0.4rem', flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="form-input"
-                          style={{ padding: '0.35rem 0.65rem', fontSize: '0.76rem', width: 'auto', borderRadius: '7px', cursor: 'pointer', background: 'transparent', whiteSpace: 'nowrap' }}
-                          onClick={(e) => handleCopyTimestamp(clip, e)}
-                          title={t.results.copyTimestampTooltip}
-                        >
-                          {t.results.copyTimestamp}
-                        </button>
-                        <button
-                          type="button"
-                          className="form-input"
-                          style={{ padding: '0.35rem 0.65rem', fontSize: '0.76rem', width: 'auto', borderRadius: '7px', cursor: 'pointer', background: 'transparent', whiteSpace: 'nowrap' }}
-                          onClick={(e) => handleCopyClip(clip, e)}
-                        >
-                          {t.results.copyDetails}
-                        </button>
-                        <span
-                          style={{ display: 'flex', alignItems: 'center', fontSize: '0.74rem', color: 'var(--primary)', fontWeight: 'bold', cursor: 'pointer', userSelect: 'none', marginLeft: '0.15rem' }}
-                        >
-                          {isExpanded ? t.results.hideTranscript : t.results.showTranscript}
-                        </span>
-                      </div>
-
-                      {/* Expandable transcript text block */}
-                      {isExpanded && (
-                        <div
-                          className="transcript-box"
-                          onClick={(e) => e.stopPropagation()} /* Prevents collapse */
-                        >
-                          <div style={{ fontSize: '0.75rem', fontWeight: 'bold', color: 'var(--primary)', marginBottom: '0.25rem', textTransform: 'uppercase' }}>{t.results.transcriptTitle}</div>
-                          {clip.transcript}
+                            <button
+                              type="button"
+                              className="storyboard-tool-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedClipIndex(isExpanded ? null : index);
+                              }}
+                              title="Lihat transkrip & detail"
+                            >
+                              <span>{isExpanded ? 'Tutup' : 'Detail'}</span>
+                            </button>
+                          </div>
                         </div>
-                      )}
+                      </div>
                     </div>
                   );
-                })
-              )}
-            </div>
+                })}
+              </div>
+            ) : (
+              <div className="vizard-clip-feed">
+                {sortedClips.map((clip, index) => {
+                  const isActive = activeClip?.start_time === clip.start_time && activeClip?.end_time === clip.end_time;
+                  const isMarked = !!markedClips[`${clip.start_time}_${clip.end_time}`];
+                  const isExpanded = expandedClipIndex === index;
+                  const clipDuration = Math.max(0, clip.end_time - clip.start_time);
+                  const clipKey = `${clip.start_time}_${clip.end_time}`;
+                  const clipDlState = clipDownloadStates[clipKey];
+                  const isDl = clipDlState?.status === 'downloading';
+                  const isReady = clipDlState?.status === 'ready';
+                  const videoThumb = (result.source_type === 'youtube' || (!result.video_id?.startsWith('upload_') && !result.video_id?.startsWith('gdrive_')))
+                    ? `https://img.youtube.com/vi/${result.video_id}/hqdefault.jpg`
+                    : null;
+                  const scoreOutOfTen = (Math.min(100, Math.max(0, clip.virality_score)) / 10).toFixed(1);
+                  const transcriptLines = getClipTranscriptLines(clip);
+
+                  return (
+                    <article
+                      key={index}
+                      id={`clip-card-${index}`}
+                      className={`vizard-clip-card ${isActive ? 'active' : ''} ${isMarked ? 'is-marked' : ''}`}
+                      onClick={() => setActiveClip(clip)}
+                    >
+                      {/* LEFT: Portrait 9:16 Preview Thumbnail (Like Vizard) */}
+                      <div
+                        className="vizard-portrait-col"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openStudioForClip(clip);
+                        }}
+                        title={language === 'id' ? 'Klik untuk edit di Studio 9:16' : 'Click to edit in Studio'}
+                      >
+                        <div className="vizard-portrait-box">
+                          {videoThumb ? (
+                            <img
+                              src={videoThumb}
+                              alt={clip.title}
+                              className="vizard-portrait-img"
+                              loading="lazy"
+                              onError={(e) => {
+                                (e.currentTarget as HTMLImageElement).src = `https://img.youtube.com/vi/${result.video_id}/mqdefault.jpg`;
+                              }}
+                            />
+                          ) : (
+                            <div className="vizard-portrait-fallback">
+                              <Icon name="video" size={28} />
+                            </div>
+                          )}
+                          <div className="vizard-portrait-scrim" />
+
+                          {/* Top-left Select Checkbox */}
+                          <label
+                            className="vizard-thumb-checkbox"
+                            onClick={(e) => e.stopPropagation()}
+                            title={language === 'id' ? 'Pilih untuk Render Batch' : 'Select for Batch Render'}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isMarked}
+                              onChange={() => toggleMarkedClip(clipKey)}
+                            />
+                          </label>
+
+                          {/* Top-right Quality + Duration */}
+                          <div className="vizard-thumb-badges">
+                            <span className="vizard-badge-res">9:16</span>
+                            <span className="vizard-badge-dur">{formatSeconds(clipDuration)}</span>
+                          </div>
+
+                          {/* Center Edit/Play Pill */}
+                          <div className="vizard-thumb-hover-cta">
+                            <span>🎨 {language === 'id' ? 'Edit Studio' : 'Edit Studio'}</span>
+                          </div>
+
+                          {/* Hook Preview Sample on bottom of thumb */}
+                          {(clip.hook_variations?.[0] || clip.title_suggestion) && (
+                            <div className="vizard-thumb-hook-sample">
+                              {clip.title_suggestion || clip.hook_variations?.[0]}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* RIGHT: Title + 10.0 Score + Clear Action Row + Timestamped Transcript */}
+                      <div className="vizard-content-col">
+                        <div className="vizard-card-header">
+                          <div className="vizard-card-title-wrap">
+                            <span className="vizard-rank-tag">#{index + 1}</span>
+                            <h3 className="vizard-clip-title">{clip.title}</h3>
+                            <button
+                              type="button"
+                              className="copy-mini-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCopyText(clip.title, 'Judul');
+                              }}
+                              title={t.results.copyTitleTooltip}
+                            >
+                              <Icon name="copy" />
+                            </button>
+                          </div>
+
+                          <div className={`vizard-score-box ${clip.virality_score >= 90 ? 'high' : ''}`} title={`Skor Viral AI: ${clip.virality_score}/100`}>
+                            <span className="vizard-score-main">{scoreOutOfTen}</span>
+                            <span className="vizard-score-denom">/10</span>
+                            <span className="vizard-score-flame">{clip.virality_score >= 90 ? '🔥' : '✨'}</span>
+                          </div>
+                        </div>
+
+                        {/* Metadata badges: Time range + Open Loop / Hook timing */}
+                        <div className="vizard-meta-strip">
+                          <span
+                            className="timestamp-pill"
+                            onClick={(e) => handleCopyTimestamp(clip, e)}
+                            title={t.results.copyTimestampTooltip}
+                          >
+                            <Icon name="clock" /> {formatSeconds(clip.start_time)} – {formatSeconds(clip.end_time)}
+                          </span>
+                          {clip.hook_reorder_start !== null && clip.hook_reorder_start !== undefined && clip.hook_reorder_end !== null && clip.hook_reorder_end !== undefined && (
+                            <span className="vizard-meta-pill hook">
+                              ⚡ Auto-Hook Klimaks ({formatSeconds(clip.hook_reorder_start)}–{formatSeconds(clip.hook_reorder_end)})
+                            </span>
+                          )}
+                          {clip.hook_time !== undefined && (
+                            <span
+                              className="vizard-meta-pill"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setShowOriginalVideoDrawer(true);
+                                setTimeout(() => handleSeek(clip.hook_time!), 120);
+                              }}
+                              style={{ cursor: 'pointer' }}
+                            >
+                              🎣 Hook @ {formatSeconds(clip.hook_time)}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Primary Beginner-Friendly Action Bar */}
+                        <div className="vizard-actions-row">
+                          <button
+                            type="button"
+                            className="vizard-action-primary"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openStudioForClip(clip);
+                            }}
+                          >
+                            <span>🎨</span>
+                            <span>{language === 'id' ? 'Edit & Render di Studio' : 'Edit & Export'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="vizard-action-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              playClip(clip);
+                            }}
+                          >
+                            <Icon name="play" size={14} />
+                            <span>{language === 'id' ? 'Putar Asli' : 'Play Source'}</span>
+                          </button>
+
+                          {(clip.caption_suggestion || clip.hashtag_suggestion) && (
+                            <button
+                              type="button"
+                              className="vizard-action-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const caption = clip.caption_suggestion || '';
+                                const lowercaseHashtags = (clip.hashtag_suggestion || '').toLowerCase();
+                                const fullPost = lowercaseHashtags && !caption.toLowerCase().includes(lowercaseHashtags)
+                                  ? `${caption}\n\n${lowercaseHashtags}`
+                                  : caption || lowercaseHashtags;
+                                handleCopyText(fullPost, 'Caption & Hashtag');
+                              }}
+                            >
+                              <Icon name="copy" size={14} />
+                              <span>{language === 'id' ? 'Salin Caption & #Tag' : 'Copy Caption'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            className="vizard-action-btn"
+                            disabled={isDl}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setTrimmerClip(clip);
+                            }}
+                          >
+                            {isDl ? <Icon name="loader" size={14} className="spinner-icon" /> : isReady ? <Icon name="check" size={14} /> : <Icon name="scissors" size={14} />}
+                            <span>{isDl ? (language === 'id' ? 'Mengunduh...' : 'Downloading...') : isReady ? (language === 'id' ? 'Polos Siap' : 'Ready') : (language === 'id' ? 'Trim / Unduh' : 'Trim / Download')}</span>
+                          </button>
+                        </div>
+
+                        {/* Timestamped Transcript Excerpt (Just like Vizard) */}
+                        {transcriptLines.length > 0 && (
+                          <div className="vizard-transcript-preview" onClick={(e) => e.stopPropagation()}>
+                            {transcriptLines.map((line, lIdx) => (
+                              <div key={lIdx} className="vizard-transcript-line">
+                                <span className="vizard-ts-code">[{line.time}]</span>
+                                <span className="vizard-ts-text">{line.text}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Compact Expandable Hook Variations, Caption, Hashtags & Open-Loop Story */}
+                        <div className="vizard-card-footer">
+                          <button
+                            type="button"
+                            className="vizard-expand-link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedClipIndex(isExpanded ? null : index);
+                            }}
+                          >
+                            <span>{isExpanded ? '▾ Tutup Detail Hook, Caption & Alur Cerita' : '▸ Lihat 3 Hook Viral, Caption, Hashtag & Alur Cerita'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="vizard-expand-link"
+                            onClick={(e) => handleCopyClip(clip, e)}
+                          >
+                            {t.results.copyDetails}
+                          </button>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="vizard-expanded-panel" onClick={(e) => e.stopPropagation()}>
+                            {clip.detection_evidence && (
+                              <div className="vizard-detail-note">
+                                <strong>💡 Kenapa Viral:</strong> {clip.detection_evidence}
+                              </div>
+                            )}
+
+                            {clip.hook_variations && clip.hook_variations.length > 0 && (
+                              <div className="vizard-detail-block">
+                                <div className="vizard-detail-title">🎣 3 Pilihan Hook Pembuka:</div>
+                                {clip.hook_variations.map((hook, hIdx) => {
+                                  const icons = ['🧐 Curiosity', '⚡ Bold', '📖 Story'];
+                                  return (
+                                    <div key={hIdx} className="vizard-detail-row">
+                                      <span><strong>{icons[hIdx] || `#${hIdx + 1}`}:</strong> "{hook}"</span>
+                                      <button
+                                        type="button"
+                                        className="copy-mini-btn"
+                                        onClick={() => handleCopyText(hook, 'Hook')}
+                                      >
+                                        <Icon name="copy" />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {(clip.caption_suggestion || clip.hashtag_suggestion) && (
+                              <div className="vizard-detail-block">
+                                <div className="vizard-detail-title">📱 Caption &amp; Hashtag Siap Upload:</div>
+                                {clip.caption_suggestion && <p className="vizard-caption-text">{clip.caption_suggestion}</p>}
+                                {clip.hashtag_suggestion && <div className="vizard-hashtag-text">{clip.hashtag_suggestion.toLowerCase()}</div>}
+                              </div>
+                            )}
+
+                            {((clip.story_structure && clip.story_structure.length > 0) || (clip.visual_instructions && clip.visual_instructions.length > 0)) && (
+                              <div className="vizard-detail-block">
+                                <div className="vizard-detail-title">🎬 Struktur Open-Loop &amp; Visual AI:</div>
+                                {clip.story_structure?.map((st, sIdx) => (
+                                  <div key={sIdx} className="vizard-story-row">
+                                    <strong>{st.order}. {st.role}</strong> ({formatSeconds(st.start_time)}–{formatSeconds(st.end_time)})
+                                    {st.transcript_excerpt && <div style={{ fontStyle: 'italic', color: '#cbd5e1' }}>"{st.transcript_excerpt}"</div>}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </main>
+        </>
       )}
 
       {/* Global CSS spinner keyframe animation injection */}
@@ -4902,21 +6084,85 @@ Transcript:
           color: var(--primary) !important;
         }
       `}</style>
-      {result?.analysis_mode === 'football' && <section className="glass-panel football-results-summary">
-        <div className="panel-heading"><div><h2>{language === 'id' ? 'Hasil Highlight' : 'Highlight Results'}</h2>
-          <p>{language === 'id' ? `${result.clips.length} gol · ${result.football_versions || 1} video hasil · Maksimal 3:00 per video` : `${result.clips.length} goals · ${result.football_versions || 1} output video(s) · Maximum 3:00 each`}</p></div><span className="quiet-badge">{result.model}</span></div>
-        {result.clips.length === 0 ? <p>{language === 'id' ? 'Belum ada gol yang dapat dikonfirmasi.' : 'No confirmed goals found.'}</p> : <>
-          <p>{language === 'id' ? 'Preview di editor memutar seluruh rangkaian gol sebagai satu video. Serangan, selebrasi, dan replay diringkas jika diperlukan agar hasil tidak melebihi 3 menit.' : 'The editor previews every goal as one video. Buildup, celebrations, and replays are shortened when necessary to keep the result within three minutes.'}</p>
-          <details><summary>{language === 'id' ? 'Lihat daftar gol' : 'View goal list'}</summary><ol>{result.clips.map((clip, index) => <li key={index}>{clip.title}</li>)}</ol></details>
-          {!result.football_highlights?.length && <p role="status">{footballPlanError || (language === 'id' ? 'Menyiapkan preview gabungan…' : 'Preparing combined preview…')}</p>}
-        </>}
-      </section>}
-      {/* Embedded Clip Studio Section with side inline batch progress */}
-      {result && result.clips.length > 0 && (result.analysis_mode !== 'football' || !!result.football_highlights?.length) && (
-        <ClipStudioSection
+      {workspaceStage === 'results' && !loading && result?.analysis_mode === 'football' && (
+        <section className="glass-panel football-results-summary">
+          <div className="panel-heading">
+            <div>
+              <h2>{language === 'id' ? 'Hasil Highlight' : 'Highlight Results'}</h2>
+              <p>{language === 'id' ? `${result.clips.length} gol · ${result.football_versions || 1} video hasil · Maksimal 3:00 per video` : `${result.clips.length} goals · ${result.football_versions || 1} output video(s) · Maximum 3:00 each`}</p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+              <span className="quiet-badge">{result.model}</span>
+              {result.clips.length > 0 && (
+                <button
+                  type="button"
+                  className="vizard-primary-studio-btn"
+                  onClick={() => openStudioForClip(result.clips[0])}
+                >
+                  <span>🎨</span>
+                  <span>{language === 'id' ? 'Edit & Render di Studio →' : 'Open Highlight Studio →'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+          {result.clips.length === 0 ? <p>{language === 'id' ? 'Belum ada gol yang dapat dikonfirmasi.' : 'No confirmed goals found.'}</p> : <>
+            <p>{language === 'id' ? 'Preview di editor memutar seluruh rangkaian gol sebagai satu video. Serangan, selebrasi, dan replay diringkas jika diperlukan agar hasil tidak melebihi 3 menit.' : 'The editor previews every goal as one video. Buildup, celebrations, and replays are shortened when necessary to keep the result within three minutes.'}</p>
+            <details><summary>{language === 'id' ? 'Lihat daftar gol' : 'View goal list'}</summary><ol>{result.clips.map((clip, index) => <li key={index}>{clip.title}</li>)}</ol></details>
+            {!result.football_highlights?.length && <p role="status">{footballPlanError || (language === 'id' ? 'Menyiapkan preview gabungan…' : 'Preparing combined preview…')}</p>}
+          </>}
+        </section>
+      )}
+
+      {/* STAGE 4: FOCUSED CLIP STUDIO EDITOR (Un-cluttered isolated stage) */}
+      {workspaceStage === 'studio' && !loading && result && result.clips.length > 0 && (result.analysis_mode !== 'football' || !!result.football_highlights?.length) && (
+        <>
+          <div className="studio-stage-topbar">
+            <button
+              type="button"
+              className="vizard-back-btn"
+              onClick={() => {
+                setWorkspaceStage('results');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            >
+              ← {language === 'id' ? 'Kembali ke Daftar Klip' : 'Back to Clips List'}
+            </button>
+
+            <div className="studio-clip-switcher" aria-label="Pindah Klip">
+              {result.clips.map((c, idx) => {
+                const isSel = activeClip?.start_time === c.start_time && activeClip?.end_time === c.end_time;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`studio-switcher-pill ${isSel ? 'active' : ''}`}
+                    onClick={() => setActiveClip(c)}
+                    title={c.title}
+                  >
+                    <span>#{idx + 1}</span>
+                    <span className="studio-switcher-title">{c.title}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              className="vizard-secondary-pill-btn"
+              onClick={() => setWorkspaceStage('home')}
+            >
+              + {language === 'id' ? 'Video Baru' : 'New Video'}
+            </button>
+          </div>
+
+          <ClipStudioSection
           key={`${result.video_id}_${result.analysis_mode}_${result.football_versions}`}
+          analysisMode={result.analysis_mode || analysisMode}
+          defaultFacecamPosition={gamingFacecamPosition}
           videoUrl={result.video_url || url}
           videoId={result.video_id}
+          transcript={result.transcript}
+          transcriptLanguage={transcriptLanguage}
           footballHighlights={result.football_highlights}
           footballVersions={result.analysis_mode === 'football' ? (result.football_versions || 1) : undefined}
           allClips={result.clips}
@@ -4936,7 +6182,8 @@ Transcript:
           }}
           onRetryClip={handleRetryBatchClip}
           onOpenCookiesModal={() => setIsCookiesModalOpen(true)}
-        />
+          />
+        </>
       )}
 
       {/* Cookie Pre-check Warning Modal */}

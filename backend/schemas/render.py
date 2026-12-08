@@ -6,8 +6,13 @@ class RenderSettingsModel(BaseModel):
     aspect_ratio: str = "9:16"
     background_style: str = "black"
     enable_face_tracking: bool = True
-    streamer_preset: str = "none"
+    streamer_preset: str = "none"  # "none" | "split_top_cam" | "split_broll" | "pip_corner"
+    broll_enabled: Optional[bool] = False
+    broll_file_path: Optional[str] = None
     facecam_position: Optional[str] = "auto"
+    facecam_pan_x: Optional[float] = None
+    facecam_pan_y: Optional[float] = None
+    facecam_zoom: Optional[float] = None
     title_text: Optional[str] = None
     title_prefix: Optional[str] = ""
     title_suffix: Optional[str] = ""
@@ -26,9 +31,32 @@ class RenderSettingsModel(BaseModel):
     text_case: str = "uppercase"
     title_text_case: Optional[str] = "uppercase"
     title_y_percent: Optional[float] = None
+    subtitle_x_percent: Optional[float] = 50.0
     subtitle_y_percent: Optional[float] = None
     subtitle_position_mode: Optional[str] = "bottom"
     subtitle_center_y_percent: Optional[float] = 50.0
+    # Hook Templates, Visual Intros & Color Filters
+    hook_template: Optional[str] = "classic"
+    hook_animation: Optional[str] = "none"
+    hook_kicker: Optional[str] = ""
+    hook_source: Optional[str] = ""
+    hook_highlight_line: Optional[str] = "auto"
+    hook_visual_preset: Optional[str] = "none"
+    hook_visual_color: Optional[str] = "#A855F7"
+    enable_hook_reorder: Optional[bool] = True
+    hook_transition: Optional[str] = "fadewhite"
+    hook_transition_duration: Optional[float] = 0.28
+    video_motion: Optional[str] = "none"
+    video_filter: Optional[str] = "none"
+    video_filter_intensity: Optional[float] = 80.0
+    # Advanced Subtitle Typography & Animation
+    subtitle_animation: Optional[str] = "subtle_pop"
+    subtitle_language: Optional[str] = None
+    subtitle_translate_to: Optional[str] = None
+    subtitle_primary_color: Optional[str] = None
+    subtitle_highlight_color: Optional[str] = None
+    subtitle_outline_color: Optional[str] = None
+    subtitle_outline_width: Optional[float] = None
     # Background Music
     bgm_enabled: Optional[bool] = False
     bgm_file_path: Optional[str] = None
@@ -49,6 +77,11 @@ class RenderSettingsModel(BaseModel):
     watermark_opacity: Optional[float] = 80.0
     watermark_x: Optional[float] = 90.0
     watermark_y: Optional[float] = 8.0
+    # End-Card CTA Poster (Clipper Outro)
+    cta_enabled: Optional[bool] = False
+    cta_poster_path: Optional[str] = None
+    cta_duration: Optional[float] = 2.5
+    cta_text: Optional[str] = None
     hardware_accel: Optional[str] = "auto"
     # Multi-Segment Merged Highlight Video
     render_mode: Optional[str] = "separate"  # "separate" | "merged"
@@ -65,3 +98,19 @@ class RenderBatchRequest(BaseModel):
 class RetryBatchRequest(BaseModel):
     clip_indices: Optional[List[int]] = None
     cookies: Optional[str] = None
+
+
+class ClipSubtitlesRequest(BaseModel):
+    video_url: str
+    video_id: str
+    start_time: float
+    end_time: float
+    cookies: Optional[str] = None
+    language: Optional[str] = "id"
+    fallback_transcript: Optional[List[Dict[str, Any]]] = None
+
+
+class TranslateSubtitlesRequest(BaseModel):
+    cues: List[Dict[str, Any]]
+    target_language: str
+    source_language: Optional[str] = "auto"
