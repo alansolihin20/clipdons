@@ -24,10 +24,10 @@ jobs:
           python3 -m venv .venv_mac
           .venv_mac/bin/pip install --upgrade pip
           .venv_mac/bin/pip install -r backend/requirements.txt pyinstaller
-      - name: Install Node dependencies & build DMG
-        run: |
-          npm ci
-          npm run build:dmg
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build DMG
+        run: npm run build:dmg
       - uses: actions/upload-artifact@v4
         with:
           name: ClipDons-macOS-DMG
@@ -44,14 +44,16 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install Python dependencies
+        shell: cmd
         run: |
           python -m venv .venv
           .venv\Scripts\python.exe -m pip install --upgrade pip
-          .venv\Scripts\python.exe -m pip install -r backend/requirements.txt pyinstaller
-      - name: Install Node dependencies & build EXE
-        run: |
-          npm ci
-          npm run build:exe
+          .venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          .venv\Scripts\python.exe -m pip install -r backend\requirements.txt pyinstaller
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build EXE
+        run: npm run build:exe
       - uses: actions/upload-artifact@v4
         with:
           name: ClipDons-Windows-EXE
