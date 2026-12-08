@@ -43,21 +43,25 @@ if (stageOutDir !== finalOutDir) {
   fs.mkdirSync(stageOutDir, { recursive: true });
 }
 
-const ebBin = path.join(
-  rootDir,
-  'node_modules',
-  '.bin',
-  process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder'
-);
+const ebCli = path.join(rootDir, 'node_modules', 'electron-builder', 'out', 'cli', 'cli.js');
+if (!fs.existsSync(ebCli)) {
+  console.error(`[package-desktop] electron-builder CLI not found at ${ebCli}`);
+  process.exit(1);
+}
 
 const args = isMacTarget ? ['--mac', 'dmg'] : ['--win', 'nsis', 'portable'];
 args.push('--publish', 'never', `-c.directories.output=${stageOutDir}`);
 
 console.log(`[package-desktop] Running electron-builder (${targetArg}) -> ${stageOutDir}`);
-const res = spawnSync(ebBin, args, {
+console.log(`[package-desktop] Args: ${args.join(' ')}`);
+const res = spawnSync(process.execPath, [ebCli, ...args], {
   cwd: rootDir,
   stdio: 'inherit',
-  shell: process.platform === 'win32',
+  env: {
+    ...process.env,
+    EP_PRE_RELEASE: '',
+    EP_DRAFT: '',
+  },
 });
 
 if (res.status !== 0) {

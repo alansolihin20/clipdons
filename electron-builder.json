@@ -3,6 +3,7 @@
   "productName": "ClipDons",
   "copyright": "Copyright © 2026 ClipDons",
   "asar": false,
+  "publish": null,
   "directories": {
     "output": "dist_installer",
     "buildResources": "build"
